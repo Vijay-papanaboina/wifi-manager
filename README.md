@@ -122,6 +122,12 @@ The following must be installed and running on your system:
 
 These are automatically installed as dependencies when using the AUR package.
 
+#### Bluetooth Pairing Agent (Minimal Wayland Compositors)
+
+`wifi-manager` does not implement its own BlueZ pairing agent (`org.bluez.Agent1`). On minimal Wayland compositors without GNOME or KDE, you need a pairing agent running to pair new devices that require confirmation, PIN entry, or service authorization:
+
+- **`blueman`** (installed with the AUR package): provides `blueman-applet`. Start it in your compositor autostart via `systemctl --user start blueman-applet.service` if your session does not launch it automatically via XDG autostart or D-Bus activation.
+
 Night Mode requires a compositor exposing `wlr-gamma-control`, or KDE Plasma 6
 with `kwriteconfig6` and `kreadconfig6` from KConfig available in `PATH`.
 The KDE backend reads its settings at startup. The toggle requests constant
@@ -177,24 +183,10 @@ cargo run
 
 **System Dependencies:**
 
-**Arch Linux:**
-
 ```sh
-sudo pacman -S gtk4 gtk4-layer-shell networkmanager bluez rust libpulse
+sudo pacman -S gtk4 gtk4-layer-shell networkmanager bluez blueman rust libpulse
 ```
-
-**Fedora:**
-
-```sh
-sudo dnf install gtk4-devel gtk4-layer-shell-devel NetworkManager bluez rust cargo pulseaudio-libs-devel
-```
-
-**Ubuntu/Debian:**
-
-```sh
-sudo apt install libgtk-4-dev libgtk4-layer-shell-dev network-manager bluez cargo libpulse-dev
-```
-
+<!--  -->
 **Build:**
 
 ```sh

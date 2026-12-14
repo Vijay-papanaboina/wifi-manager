@@ -20,11 +20,10 @@ log = "0.4.29"
 memmap2 = "0.9.10"
 rustix = "1.1.3"
 serde = { version = "1", features = ["derive"] }
-smithay-client-toolkit = "0.20.0"
 toml = "0.8"
 toml_edit = "0.22"
 wayland-client = "0.31.12"
-wayland-protocols-wlr = "0.3.10"
+wayland-protocols-wlr = { version = "0.3.10", features = ["client"] }
 zbus = "5.13.2"
 
 [lints.rust]
