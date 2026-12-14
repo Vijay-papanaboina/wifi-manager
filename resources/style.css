@@ -10,6 +10,15 @@ window:not(tooltip) > box {
   background: transparent;
 }
 
+window.panel-backdrop {
+  background: transparent;
+}
+
+window.panel-backdrop > box {
+  /* Non-zero alpha forces GTK4 to attach a Wayland buffer so the compositor maps the backdrop. */
+  background: rgba(0, 0, 0, 0.005);
+}
+
 /* ── Panel ─────────────────────────────────────────────────────────────────── */
 
 .wifi-panel {

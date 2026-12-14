@@ -60,6 +60,7 @@ impl PanelPage {
 #[derive(Clone)]
 pub(crate) struct PanelWidgets {
     pub window: ApplicationWindow,
+    pub backdrop: gtk4::Window,
     pub wifi_switch: gtk4::Switch,
     pub title_label: gtk4::Label,
     /// Compatibility status sink used by existing async controllers.  It is
@@ -181,8 +182,9 @@ pub(crate) fn build_window(app: &Application) -> PanelWidgets {
     // Initialize layer shell.
     window.init_layer_shell();
     window.set_namespace(Some("wifi-manager"));
-    window.set_layer(Layer::Top);
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    // Keep the panel on Overlay so it always renders above the Top-layer click backdrop.
+    window.set_layer(Layer::Overlay);
+    window.set_keyboard_mode(KeyboardMode::Exclusive);
 
     // Apply position from config.
     apply_position(&window, &config);
@@ -402,9 +404,15 @@ pub(crate) fn build_window(app: &Application) -> PanelWidgets {
     window.set_child(Some(&main_box));
 
     load_css();
+    let backdrop = build_backdrop_window(app);
+    {
+        let backdrop_on_destroy = backdrop.clone();
+        window.connect_destroy(move |_| backdrop_on_destroy.destroy());
+    }
 
     let widgets = PanelWidgets {
         window,
+        backdrop,
         wifi_switch: header.toggle_switch,
         title_label: header.title_label,
         status_label: header.status_label,
@@ -620,6 +628,27 @@ pub(crate) fn apply_runtime_config(
     controls.apply_config(config);
     home.apply_config(config);
     media.apply_config(&config.media_icon);
+}
+
+/// Build a transparent fullscreen layer-shell backdrop behind the panel to catch outside clicks.
+fn build_backdrop_window(app: &Application) -> gtk4::Window {
+    let backdrop = gtk4::Window::builder().application(app).build();
+    backdrop.set_decorated(false);
+    backdrop.init_layer_shell();
+    backdrop.set_namespace(Some("wifi-manager-backdrop"));
+    backdrop.set_layer(Layer::Top);
+    backdrop.set_keyboard_mode(KeyboardMode::None);
+    backdrop.set_exclusive_zone(-1);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        backdrop.set_anchor(edge, true);
+    }
+    backdrop.add_css_class("panel-backdrop");
+
+    let fill = GtkBox::new(Orientation::Vertical, 0);
+    fill.set_hexpand(true);
+    fill.set_vexpand(true);
+    backdrop.set_child(Some(&fill));
+    backdrop
 }
 
 fn set_pointer_cursor<W: IsA<gtk4::Widget>>(widget: &W) {

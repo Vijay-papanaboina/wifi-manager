@@ -89,19 +89,38 @@ fn start_application() {
             use gtk4::glib::object::ObjectExt;
             widgets.window.downgrade().into()
         };
+        let backdrop_ref: glib::SendWeakRef<gtk4::Window> = {
+            use gtk4::glib::object::ObjectExt;
+            widgets.backdrop.downgrade().into()
+        };
 
         let panel_state = daemon::PanelState::new(move |visible| {
             let window_ref = window_ref.clone();
+            let backdrop_ref = backdrop_ref.clone();
             glib::MainContext::default().invoke(move || {
                 if let Some(window) = window_ref.upgrade() {
                     if visible {
+                        if let Some(backdrop) = backdrop_ref.upgrade() {
+                            backdrop.present();
+                        }
                         window.present();
                     } else {
                         window.set_visible(false);
+                        if let Some(backdrop) = backdrop_ref.upgrade() {
+                            backdrop.set_visible(false);
+                        }
                     }
                 }
             });
         });
+
+        let outside_click = gtk4::GestureClick::new();
+        outside_click.set_button(0);
+        let hide_state = panel_state.clone();
+        outside_click.connect_pressed(move |_, _, _, _| {
+            hide_state.hide();
+        });
+        widgets.backdrop.add_controller(outside_click);
 
         // Audio, battery, display, and power actions do not depend on a
         // successful NetworkManager connection.  Start them immediately so
