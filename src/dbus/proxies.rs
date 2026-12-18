@@ -67,6 +67,10 @@ pub(crate) trait Device {
     #[zbus(property)]
     fn device_type(&self) -> zbus::Result<u32>;
 
+    /// Current device state
+    #[zbus(property, name = "State")]
+    fn device_state(&self) -> zbus::Result<u32>;
+
     /// Current active connection
     #[zbus(property)]
     fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;

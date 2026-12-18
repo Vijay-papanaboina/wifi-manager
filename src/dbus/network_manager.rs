@@ -20,6 +20,9 @@ pub(crate) struct WifiManager {
 /// NM device type constant for WiFi
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
 
+/// NM device state for an available but disconnected device.
+pub(crate) const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AccessPointReadError {
     UnknownObject,
@@ -284,6 +287,16 @@ impl WifiManager {
 
         log::info!("Disconnected from WiFi");
         Ok(())
+    }
+
+    /// Only a disconnected, available device needs background reconnect scans.
+    pub(crate) async fn is_disconnected(&self) -> zbus::Result<bool> {
+        let device = DeviceProxy::builder(&self.connection)
+            .path(self.wifi_device_path.clone())?
+            .uncached_properties(&["State"])
+            .build()
+            .await?;
+        Ok(device.device_state().await? == NM_DEVICE_STATE_DISCONNECTED)
     }
 
     /// Enable or disable WiFi radio.

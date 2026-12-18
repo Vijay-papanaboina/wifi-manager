@@ -464,7 +464,6 @@ fn setup_visibility_pause(
             *last = visible;
             if !visible {
                 scanning::stop_wifi_auto_scan(&state);
-                // Stop bg reconnect too — panel is opening so fast loop takes over.
                 scanning::stop_wifi_bg_reconnect(&state);
                 vpn::stop_vpn_refresh(&state);
                 bluetooth::stop_bt_background_tasks(&state);
@@ -473,47 +472,22 @@ fn setup_visibility_pause(
                     bluetooth::stop_bt_discovery(state_bt).await;
                 });
 
-                // If Wi-Fi is currently disconnected, start the slow background
-                // reconnect loop so NM can find and join a saved network.
+                // Reconnect scans are useful only while the device is available,
+                // disconnected, and the panel is hidden.
                 let state_bg = Rc::clone(&state);
+                let panel_visible = panel_state.visible.clone();
                 glib::spawn_future_local(async move {
                     let wifi = get_wifi(&state_bg);
-                    // NM device state 100 = Activated (connected).
-                    // We check by asking for the active connection path;
-                    // a path of "/" means no active connection.
-                    let is_connected = match wifi
-                        .connection()
-                        .call_method(
-                            Some("org.freedesktop.NetworkManager"),
-                            wifi.wifi_device_path(),
-                            Some("org.freedesktop.DBus.Properties"),
-                            "Get",
-                            &("org.freedesktop.NetworkManager.Device", "ActiveConnection"),
-                        )
-                        .await
-                    {
-                        Ok(msg) => {
-                            match msg.body().deserialize::<zbus::zvariant::OwnedObjectPath>() {
-                                Ok(path) => path.as_str() != "/",
-                                Err(error) => {
-                                    log::warn!(
-                                        "Could not decode NetworkManager ActiveConnection: {error}"
-                                    );
-                                    false
-                                }
-                            }
+                    match wifi.is_disconnected().await {
+                        Ok(true) if !panel_visible.load(Ordering::Relaxed) => {
+                            scanning::start_wifi_bg_reconnect(state_bg);
                         }
-                        Err(_) => false,
-                    };
-
-                    if !is_connected {
-                        log::info!("Panel hidden while disconnected — starting bg reconnect loop");
-                        scanning::start_wifi_bg_reconnect(state_bg);
-                    } else {
-                        log::info!("Panel hidden while connected — no bg reconnect needed");
+                        Ok(_) => {}
+                        Err(error) => log::warn!("Failed to read Wi-Fi device state: {error}"),
                     }
                 });
             } else {
+                scanning::stop_wifi_bg_reconnect(&state);
                 if wifi_tab.is_active() {
                     scanning::start_wifi_auto_scan(
                         Rc::clone(&state),
