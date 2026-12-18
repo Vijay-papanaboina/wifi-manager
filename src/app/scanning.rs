@@ -238,17 +238,7 @@ pub(super) fn start_wifi_bg_reconnect(state: Rc<RefCell<AppState>>) {
     }
 
     // Fire an immediate scan right now — don't wait 60 s for the first one.
-    glib::spawn_future_local({
-        let state = Rc::clone(&state);
-        async move {
-            let wifi = get_wifi(&state);
-            if let Err(e) = wifi.request_scan().await {
-                log::debug!("BG reconnect: immediate scan failed (may not be an error): {e}");
-            } else {
-                log::info!("BG reconnect: immediate scan triggered");
-            }
-        }
-    });
+    glib::spawn_future_local(run_wifi_bg_reconnect_scan(Rc::clone(&state)));
 
     // Then repeat every 60 s until the timer is removed.
     let scan_id =
@@ -259,21 +249,39 @@ pub(super) fn start_wifi_bg_reconnect(state: Rc<RefCell<AppState>>) {
                 if state.borrow().wifi_bg_reconnect_source.is_none() {
                     return glib::ControlFlow::Break;
                 }
-                let state_clone = Rc::clone(&state);
-                glib::spawn_future_local(async move {
-                    let wifi = get_wifi(&state_clone);
-                    if let Err(e) = wifi.request_scan().await {
-                        log::debug!("BG reconnect: periodic scan failed: {e}");
-                    } else {
-                        log::info!("BG reconnect: periodic scan triggered");
-                    }
-                });
+                glib::spawn_future_local(run_wifi_bg_reconnect_scan(Rc::clone(&state)));
                 glib::ControlFlow::Continue
             }
         });
 
     state.borrow_mut().wifi_bg_reconnect_source = Some(scan_id);
     log::info!("BG reconnect loop started (interval: 60 s)");
+}
+
+/// Recheck the device state before each scan in case a state change or panel
+/// visibility change occurred after the scan was scheduled.
+async fn run_wifi_bg_reconnect_scan(state: Rc<RefCell<AppState>>) {
+    if state.borrow().wifi_bg_reconnect_source.is_none() {
+        return;
+    }
+
+    let wifi = get_wifi(&state);
+    match wifi.is_disconnected().await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            log::debug!("BG reconnect: failed to read Wi-Fi device state: {error}");
+            return;
+        }
+    }
+    if state.borrow().wifi_bg_reconnect_source.is_none() {
+        return;
+    }
+    if let Err(error) = wifi.request_scan().await {
+        log::debug!("BG reconnect: scan failed: {error}");
+    } else {
+        log::info!("BG reconnect: scan triggered");
+    }
 }
 
 /// Stop the background reconnect scan loop.

@@ -2,11 +2,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::dbus::network_manager::WifiManager;
+use crate::dbus::network_manager::{NM_DEVICE_STATE_DISCONNECTED, WifiManager};
 use crate::ui::{
     home::{HomeWidgets, TileState},
     window::PanelWidgets,
@@ -81,6 +82,7 @@ pub(super) fn setup_live_updates(
         let status = status.clone();
         let switch = switch.clone();
         let wifi_tab = wifi_tab.clone();
+        let panel_visible = panel_visible.clone();
         async move {
             refreshes
                 .run(std::time::Duration::from_millis(300), |kind| {
@@ -90,6 +92,7 @@ pub(super) fn setup_live_updates(
                     let switch = switch.clone();
                     let wifi_tab = wifi_tab.clone();
                     let home = home.clone();
+                    let panel_visible = panel_visible.clone();
                     async move {
                         let wifi = get_wifi(&state);
                         if kind == RefreshKind::Device {
@@ -104,7 +107,7 @@ pub(super) fn setup_live_updates(
                                 }
                             }
                         }
-                        if wifi_tab.is_active() {
+                        if panel_visible.load(Ordering::Relaxed) && wifi_tab.is_active() {
                             refresh_list(&state, &list_box, &status).await;
                         }
                     }
@@ -117,6 +120,7 @@ pub(super) fn setup_live_updates(
     {
         let state = Rc::clone(&state);
         let refreshes = Rc::clone(&refreshes);
+        let panel_visible = panel_visible.clone();
 
         glib::spawn_future_local(async move {
             let wifi = get_wifi(&state);
@@ -163,24 +167,12 @@ pub(super) fn setup_live_updates(
                     args.reason
                 );
 
-                // NM device state constants:
-                //   20  = Unavailable  (e.g. Wi-Fi radio off)
-                //   30  = Disconnected
-                //   100 = Activated (connected)
-                let new_state = args.new_state;
-
-                let is_hidden = !panel_visible.load(std::sync::atomic::Ordering::Relaxed);
-
-                if new_state == 100 {
-                    // Connected — stop the background reconnect loop immediately.
-                    super::scanning::stop_wifi_bg_reconnect(&state);
-                    log::info!("StateChanged: connected — bg reconnect loop stopped");
-                } else if (new_state == 30 || new_state == 20) && is_hidden {
-                    // Disconnected while panel is hidden — start the loop.
+                if args.new_state == NM_DEVICE_STATE_DISCONNECTED
+                    && !panel_visible.load(Ordering::Relaxed)
+                {
                     super::scanning::start_wifi_bg_reconnect(Rc::clone(&state));
-                    log::info!(
-                        "StateChanged: disconnected while hidden — bg reconnect loop started"
-                    );
+                } else {
+                    super::scanning::stop_wifi_bg_reconnect(&state);
                 }
 
                 refreshes.request(RefreshKind::Device);
@@ -192,6 +184,7 @@ pub(super) fn setup_live_updates(
     // Subscribe and start draining each stream immediately; do not leave an
     // existing stream idle while awaiting another subscription on the same bus.
     for added in [true, false] {
+        let panel_visible = panel_visible.clone();
         let state = Rc::clone(&state);
         let wifi_tab = wifi_tab.clone();
         let refreshes = Rc::clone(&refreshes);
@@ -218,7 +211,7 @@ pub(super) fn setup_live_updates(
             };
 
             let request_refresh = || {
-                if wifi_tab.is_active() {
+                if panel_visible.load(Ordering::Relaxed) && wifi_tab.is_active() {
                     refreshes.request(RefreshKind::Networks);
                 }
             };
