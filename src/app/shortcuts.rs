@@ -25,45 +25,29 @@ pub(super) fn setup_escape_key(widgets: &PanelWidgets, panel_state: crate::daemo
     widgets.window.add_controller(key_controller);
 }
 
-/// Poll the reload_requested flag and reload config/CSS when set.
-pub(super) fn setup_reload_on_request(
-    widgets: &PanelWidgets,
-    state: Rc<RefCell<AppState>>,
-    reload_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+/// Reload application preferences and refresh the current network list.
+pub(super) fn setup_reload(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
+    use gtk4::{gio, prelude::*};
+
+    let action = gio::SimpleAction::new("reload", None);
     let list_box = widgets.network_list_box.clone();
-    let status = widgets.status_label.clone();
-    let window = widgets.window.clone();
+    let status = widgets.wifi_status_label.clone();
+    let window = widgets.window.downgrade();
     let controls = widgets.controls.clone();
     let home = widgets.home.clone();
     let media = widgets.media.clone();
-
-    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
-        if reload_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            log::info!("Reload requested - refreshing network list with new config");
-            let state = Rc::clone(&state);
-            let list_box = list_box.clone();
-            let status = status.clone();
-            let window = window.clone();
-            let controls = controls.clone();
-            let home = home.clone();
-            let media = media.clone();
-
-            glib::spawn_future_local(async move {
-                // Reload CSS
-                crate::ui::window::reload_css();
-                // Reapply placement and configurable control glyphs.
-                crate::ui::window::apply_runtime_config(
-                    &window,
-                    &controls,
-                    &home,
-                    &media,
-                    &Config::load(),
-                );
-                // Refresh network list (which also reloads network icons).
-                refresh_list(&state, &list_box, &status).await;
-            });
-        }
-        glib::ControlFlow::Continue
+    action.connect_activate(move |_, _| {
+        let Some(window) = window.upgrade() else { return };
+        let config = Config::load();
+        crate::ui::window::reload_css();
+        crate::ui::window::apply_runtime_config(&window, &controls, &home, &media, &config);
+        state.borrow_mut().config = config;
+        let state = Rc::clone(&state);
+        let list_box = list_box.clone();
+        let status = status.clone();
+        glib::spawn_future_local(async move {
+            refresh_list(&state, &list_box, &status).await;
+        });
     });
+    widgets.window.add_action(&action);
 }

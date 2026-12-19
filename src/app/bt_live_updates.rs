@@ -56,29 +56,6 @@ async fn refresh_home_bluetooth_snapshot(bt: &BluetoothManager, home: &HomeWidge
     }
 }
 
-/// Debounce Home-only refreshes shared by the ObjectManager added/removed
-/// streams. Discovery commonly emits a burst, and a single pending source
-/// keeps those signals from serializing full BlueZ snapshots.
-fn schedule_home_bluetooth_refresh(
-    pending: &Rc<RefCell<Option<glib::SourceId>>>,
-    bt: BluetoothManager,
-    home: HomeWidgets,
-) {
-    if pending.borrow().is_some() {
-        return;
-    }
-
-    let pending_for_callback = Rc::clone(pending);
-    let source_id =
-        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
-            pending_for_callback.borrow_mut().take();
-            glib::spawn_future_local(async move {
-                refresh_home_bluetooth_snapshot(&bt, &home).await;
-            });
-        });
-    *pending.borrow_mut() = Some(source_id);
-}
-
 /// Subscribe to BlueZ ObjectManager signals for live BT updates.
 ///
 /// Watches `InterfacesAdded` — fires when a new device is discovered or
@@ -90,35 +67,15 @@ pub(super) fn setup_bt_live_updates(
     widgets: &PanelWidgets,
     state: Rc<RefCell<AppState>>,
     panel_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bt: BluetoothManager,
 ) {
     let bt_list_box = widgets.bt_list_box.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.bluetooth_status_label.clone();
     let bt_tab = widgets.bt_tab.clone();
-    let switch = widgets.wifi_switch.clone();
+    let switch = widgets.bluetooth_switch.clone();
     let home = widgets.home.clone();
 
     glib::spawn_future_local(async move {
-        // Wait until the BT manager is initialized
-        // (setup_bluetooth runs concurrently)
-        let mut attempts = 0_u8;
-        let bt = loop {
-            {
-                let st = state.borrow();
-                if let Some(ref bt) = st.bluetooth {
-                    break bt.clone();
-                }
-            }
-            glib::timeout_future(std::time::Duration::from_millis(500)).await;
-            attempts = attempts.saturating_add(1);
-            // Check a few times then give up (no BT adapter).
-            // Keep this counter local so a later retry is not poisoned by a
-            // previous setup attempt.
-            if attempts > 10 {
-                log::debug!("BT live updates: no adapter after 5s, giving up");
-                return;
-            }
-        };
-
         // Adapter1.Powered is a property change, not an ObjectManager
         // interface add/remove. Keep the shared switch and BT list in sync
         // when another process (for example bluetoothctl) changes power.
@@ -174,6 +131,7 @@ pub(super) fn setup_bt_live_updates(
                     continue;
                 }
 
+                switch_power.set_state(powered);
                 switch_power.set_active(powered);
                 if !powered {
                     stop_bt_background_tasks(&state_power);
@@ -347,95 +305,45 @@ pub(super) fn setup_bt_live_updates(
             }
         }
 
-        let obj_manager = match BluezObjectManagerProxy::new(conn).await {
-            Ok(p) => p,
-            Err(e) => {
-                log::error!("Failed to create BlueZ ObjectManager for live updates: {e}");
-                return;
-            }
-        };
-
-        // InterfacesAdded — new devices discovered
-        let added_stream = match obj_manager.receive_interfaces_added().await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                log::error!("Failed to subscribe to InterfacesAdded: {e}");
-                None
-            }
-        };
-
-        // InterfacesRemoved — devices disappeared
-        let removed_stream = match obj_manager.receive_interfaces_removed().await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                log::error!("Failed to subscribe to InterfacesRemoved: {e}");
-                None
-            }
-        };
-
-        if added_stream.is_none() && removed_stream.is_none() {
-            log::error!("BT live updates: failed to subscribe to InterfacesAdded/Removed");
-            return;
-        }
-
-        log::info!("BT live updates: subscribed to InterfacesAdded/Removed signals");
-
-        use futures_util::StreamExt;
-        let home_refresh_source = Rc::new(RefCell::new(None));
-        let bt_tab_added = bt_tab.clone();
-        let bt_list_box_added = bt_list_box.clone();
-        let status_added = status.clone();
-        let state_added = Rc::clone(&state);
-        let bt_added = bt.clone();
-        let home_added = home.clone();
-        let home_refresh_added = Rc::clone(&home_refresh_source);
-        if let Some(mut added_stream) = added_stream {
+        let queue = Rc::new(super::refresh_queue::RefreshQueue::default());
+        for added in [true, false] {
+            let connection = bt.connection().clone();
+            let queue = Rc::clone(&queue);
             glib::spawn_future_local(async move {
-                while (added_stream.next().await).is_some() {
-                    schedule_home_bluetooth_refresh(
-                        &home_refresh_added,
-                        bt_added.clone(),
-                        home_added.clone(),
-                    );
-                    if !bt_tab_added.is_active() {
-                        continue;
+                use super::refresh_queue::drain_signals;
+                let Ok(proxy) = BluezObjectManagerProxy::new(&connection).await else {
+                    log::warn!("Bluetooth discovery subscription unavailable");
+                    return;
+                };
+                if added {
+                    match proxy.receive_interfaces_added().await {
+                        Ok(stream) => drain_signals(stream, |_| queue.request(())).await,
+                        Err(error) => log::warn!("Bluetooth InterfacesAdded: {error}"),
                     }
-                    log::debug!("BT InterfacesAdded — refreshing device list");
-                    glib::timeout_future(std::time::Duration::from_millis(300)).await;
-                    if !bt_tab_added.is_active() {
-                        continue;
+                } else {
+                    match proxy.receive_interfaces_removed().await {
+                        Ok(stream) => drain_signals(stream, |_| queue.request(())).await,
+                        Err(error) => log::warn!("Bluetooth InterfacesRemoved: {error}"),
                     }
-                    refresh_bt_list(&state_added, &bt_list_box_added, &status_added).await;
                 }
             });
         }
-
-        let bt_tab_removed = bt_tab.clone();
-        let bt_list_box_removed = bt_list_box.clone();
-        let status_removed = status.clone();
-        let state_removed = Rc::clone(&state);
-        let bt_removed = bt.clone();
-        let home_removed = home.clone();
-        let home_refresh_removed = Rc::clone(&home_refresh_source);
-        if let Some(mut removed_stream) = removed_stream {
-            glib::spawn_future_local(async move {
-                while (removed_stream.next().await).is_some() {
-                    schedule_home_bluetooth_refresh(
-                        &home_refresh_removed,
-                        bt_removed.clone(),
-                        home_removed.clone(),
-                    );
-                    if !bt_tab_removed.is_active() {
-                        continue;
+        queue
+            .run(std::time::Duration::from_millis(300), |()| {
+                let bt = &bt;
+                let home = &home;
+                let state = &state;
+                let bt_tab = &bt_tab;
+                let list = &bt_list_box;
+                let status = &status;
+                let visible = &panel_visible;
+                async move {
+                    refresh_home_bluetooth_snapshot(bt, home).await;
+                    if bt_tab.is_active() && visible.load(std::sync::atomic::Ordering::Relaxed) {
+                        refresh_bt_list(state, list, status).await;
                     }
-                    log::debug!("BT InterfacesRemoved — refreshing device list");
-                    glib::timeout_future(std::time::Duration::from_millis(300)).await;
-                    if !bt_tab_removed.is_active() {
-                        continue;
-                    }
-                    refresh_bt_list(&state_removed, &bt_list_box_removed, &status_removed).await;
                 }
-            });
-        }
+            })
+            .await;
     });
 }

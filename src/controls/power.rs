@@ -25,12 +25,6 @@ async fn execute_logout_command(program: &str, args: &[&str]) -> AppResult<()> {
     Ok(())
 }
 
-fn current_user() -> Option<String> {
-    ["USER", "USERNAME"]
-        .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))
-}
-
 pub(crate) fn logout() -> LocalBoxFuture<'static, AppResult<()>> {
     Box::pin(async move {
         // 1. Try UWSM if running (modern Hyprland recommended session manager)
@@ -67,11 +61,10 @@ pub(crate) fn logout() -> LocalBoxFuture<'static, AppResult<()>> {
             return Ok(());
         }
 
-        // 3. Final fallback: terminate the current user session. Supplying an
-        // actual user is required; an empty loginctl argument always fails.
-        log::warn!("Compositor exit failed or unknown; falling back to loginctl");
-        let user =
-            current_user().ok_or_else(|| AppError::from("could not determine current user"))?;
-        execute_logout_command("loginctl", &["terminate-user", &user]).await
+        let session = std::env::var("XDG_SESSION_ID")
+            .ok()
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .ok_or_else(|| AppError::from("Could not identify the desktop session for logout"))?;
+        execute_logout_command("loginctl", &["terminate-session", &session]).await
     })
 }

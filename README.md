@@ -1,13 +1,16 @@
 # wifi-manager
 
-A lightweight, native WiFi and Bluetooth manager for Wayland compositors. Built with Rust, GTK4, and layer-shell — designed as a proper alternative to `nmtui`, `nm-applet`, `blueman`, and rofi-based scripts.
+A native control center for Wayland. Manage Wi-Fi, Bluetooth, VPNs, audio, display, and power from one GTK panel.
 
 > **Status:** wifi-manager is under active development. Interfaces and configuration may change between releases.
 
 <p align="center">
-  <img src="examples/images/wifi1.webp" width="100%" />
-  <img src="examples/images/bluetooth1.webp" width="100%" />
+  <img src="examples/images/control-center.webp" width="400" alt="Home panel showing Wi-Fi, Bluetooth, audio, battery, system metrics, and quick controls" />
 </p>
+
+The Home panel above uses sample device names and readings. See the
+[Wi-Fi](examples/images/wifi1.webp) and [Bluetooth](examples/images/bluetooth1.webp)
+detail view examples.
 
 ## Table of Contents
 
@@ -39,7 +42,7 @@ It focuses on quick scanning, connect/disconnect, live state updates, and themin
 - **Connect** to open, WPA2, and WPA3 networks with inline password entry
 - **Saved network detection** — reconnects to known networks without re-entering passwords
 - **Live updates** — UI reflects WiFi state changes in real time (D-Bus signal subscriptions)
-- **Scan-on-show** — automatically rescans when the panel is toggled visible
+- **Scan-on-show** — resumes scanning when the Networks view is shown
 - **WiFi toggle** — enable/disable the wireless radio directly from the panel
 - **Forget network** — remove saved connections via the ⋮ menu on each network
 
@@ -52,7 +55,7 @@ It focuses on quick scanning, connect/disconnect, live state updates, and themin
 - **Live updates** — device list refreshes automatically via BlueZ D-Bus signals
 - **Device categories** — icons for audio, phone, computer, input, and other device types
 - **Remove device** — unpair devices via the ⋮ menu
-- **Graceful fallback** — BT tab is hidden if no Bluetooth adapter is detected
+- **Graceful fallback** — the Bluetooth detail page explains when no adapter or service is available
 - **Battery reporting** — shows an optional BlueZ device battery percentage when available
 
 ### Audio
@@ -120,7 +123,13 @@ The following must be installed and running on your system:
 - **GTK4** — UI toolkit
 - **gtk4-layer-shell** — Wayland layer-shell integration
 
-These are automatically installed as dependencies when using the AUR package.
+The panel requires a Wayland compositor that supports layer shell. Wi-Fi and
+VPN use NetworkManager, but VPN also works on Ethernet without a Wi-Fi adapter.
+Bluetooth requires BlueZ and an adapter. Audio, battery, brightness, and power
+profiles depend on their own services and hardware. Unavailable features are
+reported independently in the panel.
+
+The AUR package installs the core runtime dependencies.
 
 #### Bluetooth Pairing Agent (Minimal Wayland Compositors)
 
@@ -175,7 +184,7 @@ cargo run
 
 **Requirements:**
 
-- Linux with Wayland (Hyprland, Sway, or any wlroots-based compositor)
+- Linux with a Wayland compositor that supports layer shell, such as Hyprland or Sway
 - [NetworkManager](https://networkmanager.dev/) as the system network service
 - [BlueZ](http://www.bluez.org/) for Bluetooth support (optional)
 - GTK4 and gtk4-layer-shell libraries
@@ -345,7 +354,7 @@ wifi-manager ships with a dark default theme. To customize, create:
 ~/.config/wifi-manager/style.css
 ```
 
-Your CSS overrides the default theme. For a complete list of available classes and structure, please refer to the [example style.css](examples/style.css) file provided in the repository. You can copy this file to your configuration directory and modify it to override any part of the UI styling.
+Your CSS overrides the default theme. Start with the [small override example](examples/style.css). The [built-in stylesheet](resources/style.css) shows the available classes.
 
 ## Architecture
 
@@ -382,6 +391,7 @@ src/
 ├── controls/
 │   ├── mod.rs               # Entry point for backend controls
 │   ├── brightness.rs        # BrightnessManager (systemd-logind + sysfs)
+│   ├── charge_limit.rs      # Charge thresholds and the privileged helper
 │   ├── audio.rs             # AudioManager (libpulse-binding)
 │   ├── night_mode.rs        # NightModeManager (wlr-gamma-control or KDE Plasma 6)
 │   └── power.rs             # PowerManager (systemctl + Compositor exit)
@@ -423,10 +433,8 @@ also require `dbus-daemon` in `PATH` for the isolated NetworkManager test bus.
 
 ```sh
 cargo fmt --all -- --check
-cargo check --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets --all-features
-cargo doc --no-deps --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
 ```
 
 ## Tech Stack

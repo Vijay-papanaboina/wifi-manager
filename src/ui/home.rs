@@ -52,6 +52,7 @@ impl HomeTileWidgets {
     /// honest unavailable state while keeping the detail page reachable.
     pub(crate) fn set_status(&self, status: Option<&str>) {
         self.status.set_text(status.unwrap_or("Unavailable"));
+        self.status.set_tooltip_text(status);
         self.button.set_sensitive(true);
     }
 
@@ -62,6 +63,7 @@ impl HomeTileWidgets {
     /// Render a neutral state without inventing a hardware value.
     pub(crate) fn set_state(&self, state: TileState) {
         self.status.set_text(state.label());
+        self.status.set_tooltip_text(None);
         self.button.set_sensitive(true);
     }
 }
@@ -187,7 +189,7 @@ impl HomeWidgets {
         } else {
             format!("Output: {output} · Input: {input}")
         };
-        self.audio.status.set_text(&text);
+        self.audio.set_status(Some(&text));
     }
 }
 

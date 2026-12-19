@@ -16,21 +16,26 @@ pub(super) enum RefreshKind {
 
 /// One pending request, with device-state work taking precedence over an AP
 /// update. Notifications during a refresh guarantee a follow-up refresh.
-#[derive(Default)]
-pub(super) struct RefreshQueue {
-    pending: Cell<Option<RefreshKind>>,
+pub(super) struct RefreshQueue<K> {
+    pending: Cell<Option<K>>,
     waiter: RefCell<Option<Waker>>,
 }
 
-impl RefreshQueue {
-    pub(super) fn request(&self, kind: RefreshKind) {
+impl<K> Default for RefreshQueue<K> {
+    fn default() -> Self {
+        Self { pending: Cell::new(None), waiter: RefCell::new(None) }
+    }
+}
+
+impl<K: Copy + Ord> RefreshQueue<K> {
+    pub(super) fn request(&self, kind: K) {
         self.pending.set(Some(self.pending.get().map_or(kind, |pending| pending.max(kind))));
         if let Some(waiter) = self.waiter.borrow_mut().take() {
             waiter.wake();
         }
     }
 
-    async fn next(&self) -> RefreshKind {
+    async fn next(&self) -> K {
         poll_fn(|cx| {
             if let Some(kind) = self.pending.take() {
                 Poll::Ready(kind)
@@ -46,7 +51,7 @@ impl RefreshQueue {
     /// restart on each event, so sustained churn cannot starve UI updates.
     pub(super) async fn run<F, Fut>(&self, delay: Duration, mut refresh: F)
     where
-        F: FnMut(RefreshKind) -> Fut,
+        F: FnMut(K) -> Fut,
         Fut: Future<Output = ()>,
     {
         loop {

@@ -66,6 +66,7 @@ pub(crate) fn build_network_row(
     let ssid_label = Label::new(Some(&network.ssid));
     ssid_label.add_css_class("ssid-label");
     ssid_label.set_halign(gtk4::Align::Start);
+    ssid_label.set_tooltip_text(Some(&network.ssid));
     ssid_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
     // Subtitle line (Band · Connectivity · Pending)

@@ -39,24 +39,17 @@ use crate::ui::network_list;
 use crate::ui::window::PanelWidgets;
 
 use self::commands::ScanTarget;
+use self::state::AppState;
 pub(super) use self::state::PendingVpnAction;
-use self::state::{ActiveTab, AppState};
+use crate::ui::window::PanelPage;
 
-/// Set up all event handlers, kick off the initial scan, start live updates,
-/// and wire scan-on-show polling.
-pub(crate) fn setup(
-    widgets: &PanelWidgets,
-    wifi: WifiManager,
-    scan_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    panel_state: crate::daemon::PanelState,
-) {
-    let vpn = VpnManager::new(wifi.connection());
+/// Wire the shell immediately, then discover each service independently.
+pub(crate) fn setup(widgets: &PanelWidgets, panel_state: crate::daemon::PanelState) {
     let state = Rc::new(RefCell::new(AppState {
-        wifi,
-        vpn,
-        // The shell opens on Home; no feature page owns the compatibility
-        // status sink until navigation activates its legacy selector.
-        active_tab: ActiveTab::None,
+        wifi: None,
+        vpn: None,
+        page: PanelPage::Home,
+        config: crate::config::Config::load(),
         networks: Vec::new(),
         selected_ssid: None,
         bluetooth: None,
@@ -72,7 +65,8 @@ pub(crate) fn setup(
         bt_menu_open: false,
         wifi_scan_in_progress: false,
         wifi_auto_scan_source: None,
-        wifi_bg_reconnect_source: None,
+        wifi_bg_reconnect_task: None,
+        panel_visible: panel_state.visible.clone(),
         wifi_row_ssids: Vec::new(),
         wifi_pending: HashMap::new(),
         vpn_pending: HashMap::new(),
@@ -81,148 +75,125 @@ pub(crate) fn setup(
         vpn_view_active: false,
         vpn_view_generation: 0,
         vpn_busy_count: 0,
-        vpn_normalizing: false,
     }));
 
-    setup_status_ownership(widgets, Rc::clone(&state));
+    widgets.content_stack.connect_visible_child_name_notify({
+        let state = Rc::clone(&state);
+        move |stack| {
+            let page = match stack.visible_child_name().as_deref() {
+                Some("wifi") => PanelPage::Wifi,
+                Some("bluetooth") => PanelPage::Bluetooth,
+                _ => PanelPage::Home,
+            };
+            state.borrow_mut().page = page;
+        }
+    });
+
     connection::setup_wifi_toggle(widgets, Rc::clone(&state));
     connection::setup_network_click(widgets, Rc::clone(&state));
     connection::setup_password_actions(widgets, Rc::clone(&state));
-    live_updates::setup_live_updates(widgets, Rc::clone(&state), panel_state.visible.clone());
-    scanning::setup_scan_on_show(widgets, Rc::clone(&state), scan_requested);
-    bluetooth::setup_bluetooth(widgets, Rc::clone(&state));
-    bt_live_updates::setup_bt_live_updates(widgets, Rc::clone(&state), panel_state.visible.clone());
+    bluetooth::setup_bluetooth(widgets, Rc::clone(&state), panel_state.visible.clone());
     setup_scan_button_dispatch(widgets, Rc::clone(&state));
+    widgets.bt_tab.connect_toggled({
+        let state = Rc::clone(&state);
+        let switch = widgets.bluetooth_switch.clone();
+        let scan = widgets.scan_button.clone();
+        move |tab| {
+            if tab.is_active() {
+                let available = state.borrow().bluetooth.is_some();
+                switch.set_sensitive(available);
+                scan.set_sensitive(available);
+            }
+        }
+    });
     setup_wifi_tab_sync(widgets, Rc::clone(&state));
-    vpn::setup_vpn(widgets, Rc::clone(&state), panel_state.clone());
-    if widgets.wifi_tab.is_active() {
-        scanning::start_wifi_auto_scan(
-            Rc::clone(&state),
-            widgets.wifi_tab.clone(),
-            widgets.network_list_box.clone(),
-            widgets.status_label.clone(),
-        );
-    }
-    let reload_requested = panel_state.reload_requested.clone();
     shortcuts::setup_escape_key(widgets, panel_state.clone());
-    shortcuts::setup_reload_on_request(widgets, Rc::clone(&state), reload_requested);
-    scanning::setup_initial_state(widgets, Rc::clone(&state));
-    setup_visibility_pause(widgets, Rc::clone(&state), panel_state);
+    shortcuts::setup_reload(widgets, Rc::clone(&state));
+    setup_visibility_pause(widgets, Rc::clone(&state));
+
+    let wifi_widgets = widgets.clone();
+    let wifi_state = Rc::clone(&state);
+    glib::spawn_future_local(async move {
+        match WifiManager::new().await {
+            Ok(wifi) => {
+                wifi_state.borrow_mut().wifi = Some(wifi);
+                live_updates::setup_live_updates(&wifi_widgets, Rc::clone(&wifi_state));
+                scanning::setup_initial_state(&wifi_widgets, Rc::clone(&wifi_state));
+                if wifi_widgets.wifi_tab.is_active() {
+                    wifi_widgets.wifi_switch.set_sensitive(true);
+                    wifi_widgets
+                        .scan_button
+                        .set_sensitive(wifi_widgets.wifi_networks_tab.is_active());
+                    if wifi_widgets.window.is_visible()
+                        && wifi_widgets.wifi_networks_tab.is_active()
+                    {
+                        scanning::start_wifi_auto_scan(
+                            Rc::clone(&wifi_state),
+                            wifi_widgets.wifi_tab.clone(),
+                            wifi_widgets.network_list_box.clone(),
+                            wifi_widgets.wifi_status_label.clone(),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("Wi-Fi unavailable: {error}");
+                wifi_widgets.home.set_wifi_status(Some("Wi-Fi unavailable"));
+                wifi_widgets.wifi_status_label.set_text("Wi-Fi unavailable");
+                wifi_widgets.spinner.set_spinning(false);
+                wifi_widgets.spinner.set_visible(false);
+            }
+        }
+    });
+
+    widgets.vpn_import_button.set_sensitive(false);
+    widgets.vpn_open_button.set_sensitive(false);
+    vpn::setup_vpn(widgets, Rc::clone(&state), panel_state);
+    let widgets = widgets.clone();
+    glib::spawn_future_local(async move {
+        let result = async {
+            let connection = zbus::Connection::system().await?;
+            let nm = crate::dbus::proxies::NetworkManagerProxy::new(&connection).await?;
+            nm.active_connections().await?;
+            Ok::<_, zbus::Error>(VpnManager::new(&connection))
+        }
+        .await;
+        match result {
+            Ok(vpn) => {
+                state.borrow_mut().vpn = Some(vpn);
+                widgets.vpn_import_button.set_sensitive(true);
+                widgets.vpn_open_button.set_sensitive(true);
+                widgets.vpn_status_label.set_text("Select a VPN profile");
+                if widgets.wifi_tab.is_active() && widgets.wifi_vpn_tab.is_active() {
+                    start_current_vpn(&widgets, state);
+                }
+            }
+            Err(error) => {
+                log::warn!("VPN unavailable: {error}");
+                widgets.vpn_status_label.set_text("NetworkManager unavailable");
+                widgets.vpn_spinner.set_spinning(false);
+                widgets.vpn_spinner.set_visible(false);
+            }
+        }
+    });
 }
 
-/// Start controls whose services do not depend on NetworkManager.  This is
-/// called while the window is being activated so Audio/Power navigation and
-/// their honest unavailable states still work when Wi-Fi setup is unavailable.
-pub(crate) fn setup_system_controls(
-    widgets: &PanelWidgets,
-    panel_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+/// Start display, audio, power, system and media controllers.
+pub(crate) fn setup_system_controls(widgets: &PanelWidgets) {
     controls::setup_controls(widgets);
     audio::setup(widgets);
     system_power::setup(widgets);
-    system::setup(widgets, panel_visible);
+    system::setup(widgets);
     media::setup(widgets);
 }
 
 /// Clone the WifiManager out of the RefCell (avoids holding borrow across await).
-fn get_wifi(state: &Rc<RefCell<AppState>>) -> WifiManager {
+fn get_wifi(state: &Rc<RefCell<AppState>>) -> Option<WifiManager> {
     state.borrow().wifi.clone()
 }
 
-/// Keep compatibility status writes isolated to the visible detail page.
-///
-/// Existing controllers all receive `status_label`; that handle is now a
-/// hidden sink. Mirroring its changes into page-local labels preserves those
-/// controller APIs without allowing a Wi-Fi refresh to overwrite Bluetooth's
-/// rendered status after navigation.
-fn setup_status_ownership(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
-    let status = widgets.status_label.clone();
-    status.set_visible(false);
-
-    let wifi_status = widgets.wifi_status_label.clone();
-    let bt_status = widgets.bluetooth_status_label.clone();
-    let home = widgets.home.clone();
-    let wifi_tab_for_status = widgets.wifi_tab.clone();
-    let bt_tab_for_status = widgets.bt_tab.clone();
-    let state_for_status = Rc::clone(&state);
-    status.connect_notify_local(Some("label"), move |label, _| {
-        let text = label.text();
-        let active_tab = state_for_status.borrow().active_tab;
-        if wifi_tab_for_status.is_active() && active_tab == ActiveTab::Wifi {
-            wifi_status.set_text(text.as_str());
-            home.set_wifi_status(Some(text.as_str()));
-        } else if bt_tab_for_status.is_active() && active_tab == ActiveTab::Bluetooth {
-            bt_status.set_text(text.as_str());
-            home.set_bluetooth_status(Some(text.as_str()));
-        }
-    });
-
-    {
-        let state = Rc::clone(&state);
-        let status = status.clone();
-        widgets.wifi_tab.connect_toggled(move |tab| {
-            if tab.is_active() {
-                state.borrow_mut().active_tab = ActiveTab::Wifi;
-                status.set_text("Checking Wi-Fi…");
-            } else if state.borrow().active_tab == ActiveTab::Wifi {
-                state.borrow_mut().active_tab = ActiveTab::None;
-            }
-        });
-    }
-
-    {
-        let state = Rc::clone(&state);
-        let status = status.clone();
-        widgets.bt_tab.connect_toggled(move |tab| {
-            if tab.is_active() {
-                state.borrow_mut().active_tab = ActiveTab::Bluetooth;
-                status.set_text("Checking Bluetooth…");
-            } else if state.borrow().active_tab == ActiveTab::Bluetooth {
-                state.borrow_mut().active_tab = ActiveTab::None;
-            }
-        });
-    }
-
-    // The panel can be shown and interacted with while the initial D-Bus
-    // setup is still running. Reconcile the current selection in case a
-    // feature toggle happened before these handlers were installed.
-    if widgets.wifi_tab.is_active() {
-        state.borrow_mut().active_tab = ActiveTab::Wifi;
-        status.set_text("Checking Wi-Fi…");
-    }
-    if widgets.bt_tab.is_active() {
-        state.borrow_mut().active_tab = ActiveTab::Bluetooth;
-        status.set_text("Checking Bluetooth…");
-    }
-
-    // The switch is shared by the legacy Wi-Fi/Bluetooth controllers.  Its
-    // value is supplied by their real snapshots/toggle results, so mirror it
-    // into only the corresponding Home tile whenever one of those features
-    // owns the switch.
-    let home = widgets.home.clone();
-    let wifi_tab_for_switch = widgets.wifi_tab.clone();
-    let bt_tab_for_switch = widgets.bt_tab.clone();
-    widgets.wifi_switch.connect_notify_local(Some("active"), move |switch, _| {
-        if wifi_tab_for_switch.is_active() {
-            home.set_wifi_enabled(switch.is_active());
-        } else if bt_tab_for_switch.is_active() {
-            home.set_bluetooth_enabled(switch.is_active());
-        }
-    });
-
-    // Bluetooth hides its legacy selector when no adapter exists. Reflect
-    // that concrete availability in the home tile without probing hardware
-    // from the UI layer.
-    let home = widgets.home.clone();
-    widgets.bt_tab.connect_notify_local(Some("visible"), move |tab, _| {
-        if !tab.is_visible() {
-            home.bluetooth.set_state(crate::ui::home::TileState::Unavailable);
-        }
-    });
-}
-
 fn wifi_owns_status(state: &Rc<RefCell<AppState>>) -> bool {
-    state.borrow().active_tab == ActiveTab::Wifi
+    state.borrow().page == PanelPage::Wifi
 }
 
 pub(super) fn set_wifi_status(state: &Rc<RefCell<AppState>>, status: &gtk4::Label, text: &str) {
@@ -232,7 +203,7 @@ pub(super) fn set_wifi_status(state: &Rc<RefCell<AppState>>, status: &gtk4::Labe
 }
 
 pub(super) fn bluetooth_owns_status(state: &Rc<RefCell<AppState>>) -> bool {
-    state.borrow().active_tab == ActiveTab::Bluetooth
+    state.borrow().page == PanelPage::Bluetooth
 }
 
 pub(super) fn set_bluetooth_status(
@@ -251,13 +222,13 @@ async fn refresh_list(
     list_box: &gtk4::ListBox,
     status: &gtk4::Label,
 ) {
-    if !wifi_owns_status(state) {
+    if !state.borrow().can_refresh_wifi_list() {
         return;
     }
-    let wifi = get_wifi(state);
+    let Some(wifi) = get_wifi(state) else { return };
     let networks = wifi.get_networks().await;
 
-    if !wifi_owns_status(state) {
+    if !state.borrow().can_refresh_wifi_list() {
         return;
     }
 
@@ -270,7 +241,7 @@ async fn refresh_list(
                 None => set_wifi_status(state, status, "Not connected"),
             }
 
-            let config = crate::config::Config::load();
+            let config = state.borrow().config.clone();
             let on_forget = {
                 let state = Rc::clone(state);
                 let list_box = list_box.clone();
@@ -280,7 +251,7 @@ async fn refresh_list(
                     let list_box = list_box.clone();
                     let status = status.clone();
                     glib::spawn_future_local(async move {
-                        let wifi = get_wifi(&state);
+                        let Some(wifi) = get_wifi(&state) else { return };
                         set_wifi_status(&state, &status, &format!("Forgetting {}...", ssid));
                         match wifi.forget_network(&ssid).await {
                             Ok(_) => {
@@ -329,8 +300,9 @@ fn setup_scan_button_dispatch(widgets: &PanelWidgets, state: Rc<RefCell<AppState
     let wifi_list_box = widgets.network_list_box.clone();
     let wifi_spinner = widgets.spinner.clone();
     let wifi_scroll = widgets.network_scroll.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.wifi_status_label.clone();
 
+    let bt_status = widgets.bluetooth_status_label.clone();
     let scan_btn_cb = scan_btn.clone();
     scan_btn.connect_clicked(move |_btn| {
         match ScanTarget::from_tabs(bt_tab.is_active(), vpn_tab.is_active()) {
@@ -338,7 +310,7 @@ fn setup_scan_button_dispatch(widgets: &PanelWidgets, state: Rc<RefCell<AppState
                 Rc::clone(&state),
                 bt_tab.clone(),
                 bt_list_box.clone(),
-                status.clone(),
+                bt_status.clone(),
                 scan_btn_cb.clone(),
                 bt_spinner.clone(),
                 bt_scroll.clone(),
@@ -358,187 +330,122 @@ fn setup_scan_button_dispatch(widgets: &PanelWidgets, state: Rc<RefCell<AppState
     });
 }
 
-/// Sync the toggle switch to WiFi power state when WiFi tab is activated.
-fn setup_wifi_tab_sync(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
-    let wifi_tab = widgets.wifi_tab.clone();
-    let vpn_tab = widgets.wifi_vpn_tab.clone();
-    let switch = widgets.wifi_switch.clone();
-    let title = widgets.title_label.clone();
-    let status = widgets.status_label.clone();
-    let list_box = widgets.network_list_box.clone();
-    let scan_btn = widgets.scan_button.clone();
-    let vpn_list_box = widgets.vpn_list_box.clone();
-    let vpn_spinner = widgets.vpn_spinner.clone();
-    let vpn_scroll = widgets.vpn_scroll.clone();
-    let vpn_import_btn = widgets.vpn_import_button.clone();
-    let vpn_open_btn = widgets.vpn_open_button.clone();
-    let window = widgets.window.clone();
+fn start_current_vpn(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
+    vpn::start_vpn_refresh(
+        state,
+        widgets.wifi_tab.clone(),
+        widgets.wifi_vpn_tab.clone(),
+        vpn::VpnView {
+            window: widgets.window.clone(),
+            list_box: widgets.vpn_list_box.clone(),
+            status: widgets.vpn_status_label.clone(),
+            spinner: widgets.vpn_spinner.clone(),
+            scrolled: widgets.vpn_scroll.clone(),
+            import_btn: widgets.vpn_import_button.clone(),
+            open_btn: widgets.vpn_open_button.clone(),
+        },
+    );
+}
 
-    wifi_tab.connect_toggled(move |btn| {
-        if !btn.is_active() {
+fn setup_wifi_tab_sync(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
+    let view = widgets.clone();
+    widgets.wifi_tab.connect_toggled(move |tab| {
+        if !tab.is_active() {
             scanning::stop_wifi_auto_scan(&state);
             vpn::deactivate_vpn_view(&state);
             vpn::stop_vpn_refresh(&state);
             return;
         }
-
-        title.set_text("Wi-Fi");
-        switch.set_tooltip_text(Some("Enable/Disable Wi-Fi"));
-        if vpn_tab.is_active() {
-            scan_btn.set_sensitive(false);
-            scan_btn.set_tooltip_text(Some("Scan is disabled in VPN view"));
-        } else {
-            scan_btn.set_sensitive(true);
-            scan_btn.set_tooltip_text(Some("Scan for networks"));
+        let wifi = get_wifi(&state);
+        view.wifi_switch.set_tooltip_text(Some("Enable or disable Wi-Fi"));
+        view.wifi_switch.set_sensitive(wifi.is_some());
+        view.scan_button.set_sensitive(wifi.is_some() && view.wifi_networks_tab.is_active());
+        if view.wifi_vpn_tab.is_active() {
+            start_current_vpn(&view, Rc::clone(&state));
         }
-
-        let state_for_refresh = Rc::clone(&state);
-        let switch = switch.clone();
-        let status = status.clone();
-        let list_box = list_box.clone();
-        let status_for_refresh = status.clone();
-        let list_box_for_refresh = list_box.clone();
-        let wifi_tab_for_refresh = btn.clone();
-
-        gtk4::glib::spawn_future_local(async move {
-            let wifi = get_wifi(&state_for_refresh);
-
-            // Sync switch to actual WiFi power state
-            match wifi.is_wifi_enabled().await {
-                Ok(enabled) if wifi_tab_for_refresh.is_active() => switch.set_active(enabled),
-                Err(e) => log::error!("Failed to get WiFi state on tab switch: {e}"),
-                _ => {}
-            }
-
-            // Refresh network list
-            if wifi_tab_for_refresh.is_active() {
-                refresh_list(&state_for_refresh, &list_box_for_refresh, &status_for_refresh).await;
-            }
-        });
-
-        if vpn_tab.is_active() {
-            vpn::start_vpn_refresh(
-                Rc::clone(&state),
-                btn.clone(),
-                vpn_tab.clone(),
-                vpn::VpnView {
-                    window: window.clone(),
-                    list_box: vpn_list_box.clone(),
-                    status: status.clone(),
-                    spinner: vpn_spinner.clone(),
-                    scrolled: vpn_scroll.clone(),
-                    import_btn: vpn_import_btn.clone(),
-                    open_btn: vpn_open_btn.clone(),
-                },
-            );
-        } else {
+        if let Some(wifi) = wifi {
+            let switch = view.wifi_switch.clone();
+            let tab = tab.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(enabled) = wifi.is_wifi_enabled().await
+                    && tab.is_active()
+                {
+                    switch.set_state(enabled);
+                    switch.set_active(enabled);
+                }
+            });
+        }
+        if view.wifi_networks_tab.is_active() {
             scanning::start_wifi_auto_scan(
                 Rc::clone(&state),
-                btn.clone(),
-                list_box.clone(),
-                status.clone(),
+                tab.clone(),
+                view.network_list_box.clone(),
+                view.wifi_status_label.clone(),
             );
         }
     });
 }
 
-/// Stop background scans when the panel is hidden; resume when shown.
-fn setup_visibility_pause(
-    widgets: &PanelWidgets,
-    state: Rc<RefCell<AppState>>,
-    panel_state: crate::daemon::PanelState,
-) {
-    use std::sync::atomic::Ordering;
-
-    let last_visible = Rc::new(RefCell::new(panel_state.visible.load(Ordering::Relaxed)));
-    let wifi_tab = widgets.wifi_tab.clone();
-    let bt_tab = widgets.bt_tab.clone();
-    let wifi_list_box = widgets.network_list_box.clone();
-    let bt_list_box = widgets.bt_list_box.clone();
-    let status = widgets.status_label.clone();
-
-    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
-        let visible = panel_state.visible.load(Ordering::Relaxed);
-        let mut last = last_visible.borrow_mut();
-        if *last != visible {
-            *last = visible;
-            if !visible {
-                scanning::stop_wifi_auto_scan(&state);
-                // Stop bg reconnect too — panel is opening so fast loop takes over.
-                scanning::stop_wifi_bg_reconnect(&state);
-                vpn::stop_vpn_refresh(&state);
-                bluetooth::stop_bt_background_tasks(&state);
-                let state_bt = Rc::clone(&state);
-                glib::spawn_future_local(async move {
-                    bluetooth::stop_bt_discovery(state_bt).await;
-                });
-
-                // If Wi-Fi is currently disconnected, start the slow background
-                // reconnect loop so NM can find and join a saved network.
-                let state_bg = Rc::clone(&state);
-                glib::spawn_future_local(async move {
-                    let wifi = get_wifi(&state_bg);
-                    // NM device state 100 = Activated (connected).
-                    // We check by asking for the active connection path;
-                    // a path of "/" means no active connection.
-                    let is_connected = match wifi
-                        .connection()
-                        .call_method(
-                            Some("org.freedesktop.NetworkManager"),
-                            wifi.wifi_device_path(),
-                            Some("org.freedesktop.DBus.Properties"),
-                            "Get",
-                            &("org.freedesktop.NetworkManager.Device", "ActiveConnection"),
-                        )
-                        .await
-                    {
-                        Ok(msg) => {
-                            match msg.body().deserialize::<zbus::zvariant::OwnedObjectPath>() {
-                                Ok(path) => path.as_str() != "/",
-                                Err(error) => {
-                                    log::warn!(
-                                        "Could not decode NetworkManager ActiveConnection: {error}"
-                                    );
-                                    false
-                                }
-                            }
-                        }
-                        Err(_) => false,
-                    };
-
-                    if !is_connected {
-                        log::info!("Panel hidden while disconnected — starting bg reconnect loop");
-                        scanning::start_wifi_bg_reconnect(state_bg);
-                    } else {
-                        log::info!("Panel hidden while connected — no bg reconnect needed");
-                    }
-                });
-            } else {
-                if wifi_tab.is_active() {
+fn setup_visibility_pause(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
+    let view = widgets.clone();
+    widgets.window.connect_visible_notify(move |window| {
+        if window.is_visible() {
+            scanning::stop_wifi_bg_reconnect(&state);
+            if view.wifi_tab.is_active() {
+                if view.wifi_vpn_tab.is_active() {
+                    start_current_vpn(&view, Rc::clone(&state));
+                } else {
                     scanning::start_wifi_auto_scan(
                         Rc::clone(&state),
-                        wifi_tab.clone(),
-                        wifi_list_box.clone(),
-                        status.clone(),
+                        view.wifi_tab.clone(),
+                        view.network_list_box.clone(),
+                        view.wifi_status_label.clone(),
                     );
                 }
-                if bt_tab.is_active() {
-                    let state_bt = Rc::clone(&state);
-                    let bt_tab = bt_tab.clone();
-                    let bt_list_box = bt_list_box.clone();
-                    let status = status.clone();
-                    glib::spawn_future_local(async move {
-                        bluetooth::resume_bt_background_tasks(
-                            state_bt,
-                            bt_tab,
-                            bt_list_box,
-                            status,
-                        )
-                        .await;
-                    });
-                }
             }
+            if view.bt_tab.is_active() {
+                glib::spawn_future_local(bluetooth::resume_bt_background_tasks(
+                    Rc::clone(&state),
+                    view.bt_tab.clone(),
+                    view.bt_list_box.clone(),
+                    view.bluetooth_status_label.clone(),
+                ));
+            }
+        } else {
+            scanning::stop_wifi_auto_scan(&state);
+            vpn::deactivate_vpn_view(&state);
+            vpn::stop_vpn_refresh(&state);
+            bluetooth::stop_bt_background_tasks(&state);
+            glib::spawn_future_local(bluetooth::stop_bt_discovery(Rc::clone(&state)));
+            scanning::start_wifi_bg_reconnect(Rc::clone(&state));
         }
-        glib::ControlFlow::Continue
     });
+}
+
+/// Start immediately on show and remove the timer on hide.
+fn poll_while_visible(
+    window: &gtk4::ApplicationWindow,
+    interval: std::time::Duration,
+    tick: impl Fn() + 'static,
+) {
+    let source = RefCell::new(None::<glib::SourceId>);
+    let tick = Rc::new(tick);
+    let update = move |window: &gtk4::ApplicationWindow| {
+        if window.is_visible() {
+            if source.borrow().is_some() {
+                return;
+            }
+            tick();
+            let tick = Rc::clone(&tick);
+            let id = glib::timeout_add_local(interval, move || {
+                tick();
+                glib::ControlFlow::Continue
+            });
+            *source.borrow_mut() = Some(id);
+        } else if let Some(id) = source.borrow_mut().take() {
+            id.remove();
+        }
+    };
+    update(window);
+    window.connect_visible_notify(update);
 }

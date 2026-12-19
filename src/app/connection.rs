@@ -15,25 +15,29 @@ use super::{AppState, get_wifi, refresh_list, set_wifi_status};
 /// Wire the WiFi toggle switch (only when WiFi tab is active).
 pub(super) fn setup_wifi_toggle(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
     let list_box = widgets.network_list_box.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.wifi_status_label.clone();
     let wifi_tab = widgets.wifi_tab.clone();
 
-    widgets.wifi_switch.connect_state_set(move |_switch, enabled| {
+    widgets.wifi_switch.connect_state_set(move |switch, enabled| {
         // Only handle WiFi toggle when WiFi tab is active
-        if !wifi_tab.is_active() {
+        if !wifi_tab.is_active() || switch.state() == enabled {
             return glib::Propagation::Proceed;
         }
 
+        let Some(wifi) = get_wifi(&state) else { return glib::Propagation::Stop };
+        switch.set_sensitive(false);
         let state = Rc::clone(&state);
         let list_box = list_box.clone();
         let status = status.clone();
+        let switch = switch.clone();
 
         glib::spawn_future_local(async move {
-            let wifi = get_wifi(&state);
             let result = wifi.set_wifi_enabled(enabled).await;
+            switch.set_sensitive(true);
 
             match result {
                 Ok(_) => {
+                    switch.set_state(enabled);
                     if enabled {
                         set_wifi_status(&state, &status, "WiFi enabled");
                         glib::timeout_future(std::time::Duration::from_millis(2000)).await;
@@ -42,7 +46,7 @@ pub(super) fn setup_wifi_toggle(widgets: &PanelWidgets, state: Rc<RefCell<AppSta
                         refresh_list(&state, &list_box, &status).await;
                     } else {
                         set_wifi_status(&state, &status, "WiFi disabled");
-                        let config = crate::config::Config::load();
+                        let config = state.borrow().config.clone();
                         let empty_pending = std::collections::HashMap::new();
                         let on_forget = std::rc::Rc::new(|_ssid: String| {});
                         let row_ssids = network_list::populate_network_list(
@@ -56,13 +60,14 @@ pub(super) fn setup_wifi_toggle(widgets: &PanelWidgets, state: Rc<RefCell<AppSta
                     }
                 }
                 Err(e) => {
+                    switch.set_active(switch.state());
                     log::error!("WiFi toggle failed: {e}");
                     set_wifi_status(&state, &status, "Toggle failed");
                 }
             }
         });
 
-        glib::Propagation::Proceed
+        glib::Propagation::Stop
     });
 }
 
@@ -72,7 +77,7 @@ pub(super) fn setup_network_click(widgets: &PanelWidgets, state: Rc<RefCell<AppS
     let entry = widgets.password_entry.clone();
     let error_label = widgets.error_label.clone();
     let list_box = widgets.network_list_box.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.wifi_status_label.clone();
 
     widgets.network_list_box.connect_row_activated(move |_list, row| {
         let index = row.index() as usize;
@@ -94,7 +99,7 @@ pub(super) fn setup_network_click(widgets: &PanelWidgets, state: Rc<RefCell<AppS
                 return;
             };
 
-            let wifi = get_wifi(&state);
+            let Some(wifi) = get_wifi(&state) else { return };
 
             let set_pending = |state: &Rc<RefCell<AppState>>,
                                status: &gtk4::Label,
@@ -195,7 +200,7 @@ pub(super) fn setup_password_actions(widgets: &PanelWidgets, state: Rc<RefCell<A
     let entry = widgets.password_entry.clone();
     let error_label = widgets.error_label.clone();
     let list_box = widgets.network_list_box.clone();
-    let status_label = widgets.status_label.clone();
+    let status_label = widgets.wifi_status_label.clone();
 
     // Cancel button — hide the password section
     {
@@ -240,7 +245,7 @@ pub(super) fn setup_password_actions(widgets: &PanelWidgets, state: Rc<RefCell<A
                     (net, st.wifi.clone())
                 };
 
-                let Some(network) = network else {
+                let (Some(network), Some(wifi)) = (network, wifi) else {
                     btn.set_sensitive(true);
                     return;
                 };

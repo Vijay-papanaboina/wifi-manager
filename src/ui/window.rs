@@ -44,7 +44,7 @@ pub(crate) enum PanelPage {
 }
 
 impl PanelPage {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Home => "home",
             Self::Wifi => "wifi",
@@ -62,10 +62,9 @@ pub(crate) struct PanelWidgets {
     pub window: ApplicationWindow,
     pub backdrop: gtk4::Window,
     pub wifi_switch: gtk4::Switch,
+    pub bluetooth_switch: gtk4::Switch,
     pub title_label: gtk4::Label,
-    /// Compatibility status sink used by existing async controllers.  It is
-    /// not rendered; app/mod.rs mirrors it into page-local labels.
-    pub status_label: gtk4::Label,
+    pub vpn_status_label: gtk4::Label,
     pub wifi_status_label: gtk4::Label,
     pub bluetooth_status_label: gtk4::Label,
     pub scan_button: gtk4::Button,
@@ -108,57 +107,43 @@ impl PanelWidgets {
     /// Navigate to a root-stack page and keep legacy feature guards in sync.
     pub(crate) fn navigate_to(&self, page: PanelPage) {
         self.content_stack.set_visible_child_name(page.name());
+        self.wifi_tab.set_active(page == PanelPage::Wifi);
+        self.bt_tab.set_active(page == PanelPage::Bluetooth);
+        self.wifi_switch.set_visible(page == PanelPage::Wifi);
+        self.bluetooth_switch.set_visible(page == PanelPage::Bluetooth);
 
         match page {
             PanelPage::Home => {
                 self.title_label.set_text("Control Center");
                 self.title_label.set_visible(true);
-                self.wifi_switch.set_visible(false);
                 self.scan_button.set_visible(false);
-                self.wifi_tab.set_active(false);
-                self.bt_tab.set_active(false);
             }
             PanelPage::Wifi => {
                 self.title_label.set_text("Wi-Fi");
                 self.title_label.set_visible(false);
-                self.wifi_switch.set_visible(true);
                 self.scan_button.set_visible(true);
-                self.scan_button.set_sensitive(true);
                 self.scan_button.set_tooltip_text(Some("Scan for networks"));
-                self.wifi_tab.set_active(true);
             }
             PanelPage::Bluetooth => {
                 self.title_label.set_text("Bluetooth");
                 self.title_label.set_visible(false);
-                self.wifi_switch.set_visible(true);
                 self.scan_button.set_visible(true);
-                self.scan_button.set_sensitive(true);
                 self.scan_button.set_tooltip_text(Some("Scan for devices"));
-                self.bt_tab.set_active(true);
             }
             PanelPage::Audio => {
                 self.title_label.set_text("Audio");
                 self.title_label.set_visible(false);
-                self.wifi_switch.set_visible(false);
                 self.scan_button.set_visible(false);
-                self.wifi_tab.set_active(false);
-                self.bt_tab.set_active(false);
             }
             PanelPage::Power => {
                 self.title_label.set_text("Power");
                 self.title_label.set_visible(false);
-                self.wifi_switch.set_visible(false);
                 self.scan_button.set_visible(false);
-                self.wifi_tab.set_active(false);
-                self.bt_tab.set_active(false);
             }
             PanelPage::System => {
                 self.title_label.set_text("System");
                 self.title_label.set_visible(false);
-                self.wifi_switch.set_visible(false);
                 self.scan_button.set_visible(false);
-                self.wifi_tab.set_active(false);
-                self.bt_tab.set_active(false);
             }
         }
     }
@@ -277,6 +262,14 @@ pub(crate) fn build_window(app: &Application) -> PanelWidgets {
 
     // VPN view.
     let vpn_view = GtkBox::new(Orientation::Vertical, 0);
+    let vpn_status_label = Label::new(Some("Checking VPN service…"));
+    vpn_status_label.add_css_class("cc-detail-status");
+    vpn_status_label.set_wrap(true);
+    vpn_status_label.set_xalign(0.0);
+    vpn_status_label.set_margin_start(20);
+    vpn_status_label.set_margin_end(20);
+    vpn_status_label.set_margin_bottom(6);
+    vpn_view.append(&vpn_status_label);
     let vpn_actions = GtkBox::new(Orientation::Horizontal, 8);
     vpn_actions.add_css_class("vpn-actions-row");
     vpn_actions.set_margin_start(20);
@@ -414,8 +407,9 @@ pub(crate) fn build_window(app: &Application) -> PanelWidgets {
         window,
         backdrop,
         wifi_switch: header.toggle_switch,
+        bluetooth_switch: header.bluetooth_switch,
         title_label: header.title_label,
-        status_label: header.status_label,
+        vpn_status_label,
         wifi_status_label,
         bluetooth_status_label,
         scan_button: header.scan_button,
@@ -471,6 +465,7 @@ fn make_detail_header(title: &str, status: &Label) -> (GtkBox, Button) {
     let back = Button::from_icon_name("wifi-manager-back-symbolic");
     back.add_css_class("cc-back-button");
     back.set_tooltip_text(Some("Back to Control Center"));
+    back.update_property(&[gtk4::accessible::Property::Label("Back to Control Center")]);
     set_pointer_cursor(&back);
 
     let info = GtkBox::new(Orientation::Vertical, 2);

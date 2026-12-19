@@ -23,6 +23,10 @@ impl VpnManager {
         Self { conn: conn.clone() }
     }
 
+    pub(crate) fn connection(&self) -> &zbus::Connection {
+        &self.conn
+    }
+
     /// List all saved VPN profiles in NetworkManager.
     ///
     /// Includes:

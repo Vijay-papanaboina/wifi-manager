@@ -54,6 +54,7 @@ pub(crate) fn build_device_row(
 
     let name_label = Label::new(Some(&device.display_name));
     name_label.add_css_class("device-name");
+    name_label.set_tooltip_text(Some(&device.display_name));
     name_label.set_halign(gtk4::Align::Start);
     name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     name_row.append(&name_label);

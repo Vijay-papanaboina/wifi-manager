@@ -189,6 +189,7 @@ fn volume_control_row(
     mute.add_css_class("circular");
     mute.add_css_class("cc-audio-action");
     mute.set_tooltip_text(Some(mute_tooltip));
+    mute.update_property(&[gtk4::accessible::Property::Label(mute_tooltip)]);
     set_pointer_cursor(&mute);
 
     let scale = Scale::builder()

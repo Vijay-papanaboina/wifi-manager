@@ -15,6 +15,7 @@ fn make_glyph_button(icon: &str, tooltip: &str) -> Button {
     label.add_css_class("glyph-button-label");
 
     let button = Button::builder().child(&label).tooltip_text(tooltip).build();
+    button.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
     set_pointer_cursor(&button);
     button.add_css_class("flat");
     button.add_css_class("circular");
@@ -38,9 +39,9 @@ fn show_confirm_dialog(
         .modal(true)
         .message(title)
         .detail(message)
-        .buttons(["Cancel", "Ok"])
+        .buttons(["Cancel", title])
         .cancel_button(0)
-        .default_button(1)
+        .default_button(0)
         .build();
 
     let window_clone = window.clone();
@@ -227,9 +228,8 @@ impl ControlsPanel {
         let brightness_row =
             Box::builder().orientation(Orientation::Horizontal).spacing(12).build();
 
-        // Clickable brightness icon: click to toggle between 1% dim and last custom level
-        let brightness_btn =
-            make_glyph_button(&config.brightness_icon, "Click to toggle minimum brightness");
+        // Clickable brightness icon: click to dim to 1%
+        let brightness_btn = make_glyph_button(&config.brightness_icon, "Set brightness to 1%");
 
         let brightness_scale = Scale::builder()
             .orientation(Orientation::Horizontal)
@@ -271,7 +271,7 @@ impl ControlsPanel {
         let night_mode_btn =
             make_glyph_button(&config.night_mode_off_icon, "Click to toggle Night Mode");
 
-        // Map 0 -> 6500K (coolest/no effect), 3500 -> 3000K (warmest)
+        // Map 0 -> 6499K (coolest while enabled), 3500 -> 3000K (warmest)
         let night_mode_scale = Scale::builder()
             .orientation(Orientation::Horizontal)
             .hexpand(true)

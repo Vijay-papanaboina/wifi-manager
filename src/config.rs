@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::io;
 use std::path::PathBuf;
 
-const SAVED_CHARGE_LIMIT_PRESETS: [u8; 6] = [50, 60, 70, 80, 90, 100];
+use crate::controls::charge_limit::CHARGE_LIMIT_PRESETS;
 
 /// Window position on screen.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -170,14 +170,14 @@ impl Config {
     /// Return the saved charge limit only when it is one of the presets that
     /// the UI and root helper are allowed to apply.
     pub(crate) fn saved_charge_limit(&self) -> Option<u8> {
-        self.charge_limit.filter(|value| SAVED_CHARGE_LIMIT_PRESETS.contains(value))
+        self.charge_limit.filter(|value| CHARGE_LIMIT_PRESETS.contains(value))
     }
 
     /// Persist a successfully verified charge-limit preset without rewriting
     /// the rest of the user's TOML file. Existing comments and unrelated
     /// settings are retained by updating only the top-level assignment.
     pub(crate) fn persist_charge_limit(value: u8) -> io::Result<()> {
-        if !SAVED_CHARGE_LIMIT_PRESETS.contains(&value) {
+        if !CHARGE_LIMIT_PRESETS.contains(&value) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("unsupported charge-limit preset: {value}%"),

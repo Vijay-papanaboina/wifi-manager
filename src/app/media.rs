@@ -1,7 +1,7 @@
 //! Signal-driven MPRIS controller for the Home media card.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_util::StreamExt;
@@ -14,6 +14,12 @@ use crate::dbus::media::{self, MPRIS_PATH, MPRIS_PREFIX, MediaAction};
 use crate::domain::media::{MediaPlayerSnapshot, choose_player};
 use crate::ui::media::MediaWidgets;
 use crate::ui::window::PanelWidgets;
+
+#[derive(Default)]
+struct Artwork {
+    key: Option<(String, String)>,
+    generation: u64,
+}
 
 type Players = Rc<RefCell<HashMap<String, MediaPlayerSnapshot>>>;
 
@@ -29,9 +35,24 @@ pub(crate) fn setup(widgets: &PanelWidgets) {
         };
 
         let players: Players = Rc::new(RefCell::new(HashMap::new()));
-        let watching = Rc::new(RefCell::new(HashSet::new()));
+        let watching = Rc::new(RefCell::new(HashMap::new()));
         let sequence = Rc::new(Cell::new(0_u64));
-        let artwork_generation = Rc::new(Cell::new(0_u64));
+        let artwork_generation = Rc::new(RefCell::new(Artwork::default()));
+
+        let bus = match zbus::fdo::DBusProxy::new(&connection).await {
+            Ok(bus) => bus,
+            Err(error) => {
+                log::debug!("MPRIS ownership watch unavailable: {error}");
+                return;
+            }
+        };
+        let mut names_stream = match bus.receive_name_owner_changed().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                log::debug!("MPRIS ownership watch unavailable: {error}");
+                return;
+            }
+        };
 
         let names = match media::list_player_names(&connection).await {
             Ok(names) => names,
@@ -58,43 +79,22 @@ pub(crate) fn setup(widgets: &PanelWidgets) {
             MediaAction::Previous,
             connection.clone(),
             Rc::clone(&players),
-            Rc::clone(&sequence),
             media_widgets.clone(),
-            Rc::clone(&artwork_generation),
         );
         connect_action(
             &media_widgets.play_pause,
             MediaAction::PlayPause,
             connection.clone(),
             Rc::clone(&players),
-            Rc::clone(&sequence),
             media_widgets.clone(),
-            Rc::clone(&artwork_generation),
         );
         connect_action(
             &media_widgets.next,
             MediaAction::Next,
             connection.clone(),
             Rc::clone(&players),
-            sequence.clone(),
             media_widgets.clone(),
-            artwork_generation.clone(),
         );
-
-        let bus = match zbus::fdo::DBusProxy::new(&connection).await {
-            Ok(bus) => bus,
-            Err(error) => {
-                log::debug!("MPRIS ownership watch unavailable: {error}");
-                return;
-            }
-        };
-        let mut names_stream = match bus.receive_name_owner_changed().await {
-            Ok(stream) => stream,
-            Err(error) => {
-                log::debug!("MPRIS ownership watch unavailable: {error}");
-                return;
-            }
-        };
 
         while let Some(signal) = names_stream.next().await {
             let Ok(args) = signal.args() else { continue };
@@ -103,10 +103,14 @@ pub(crate) fn setup(widgets: &PanelWidgets) {
                 continue;
             }
             let has_owner = args.new_owner().is_some();
-            if !has_owner {
+            if args.old_owner().is_some() {
                 players.borrow_mut().remove(&name);
-                watching.borrow_mut().remove(&name);
+                if let Some(watcher) = watching.borrow_mut().remove(&name) {
+                    watcher.abort();
+                }
                 render_media(&media_widgets, &players, &artwork_generation);
+            }
+            if !has_owner {
                 continue;
             }
             start_player_watcher(
@@ -126,16 +130,18 @@ fn start_player_watcher(
     connection: zbus::Connection,
     bus_name: String,
     players: Players,
-    watching: Rc<RefCell<HashSet<String>>>,
+    watching: Rc<RefCell<HashMap<String, glib::JoinHandle<()>>>>,
     sequence: Rc<Cell<u64>>,
     widgets: MediaWidgets,
-    artwork_generation: Rc<Cell<u64>>,
+    artwork_generation: Rc<RefCell<Artwork>>,
 ) {
-    if !watching.borrow_mut().insert(bus_name.clone()) {
+    if watching.borrow().contains_key(&bus_name) {
         return;
     }
 
-    glib::spawn_future_local(async move {
+    let watchers = Rc::downgrade(&watching);
+    let name = bus_name.clone();
+    let watcher = glib::spawn_future_local(async move {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(bus_name.as_str())
@@ -143,38 +149,38 @@ fn start_player_watcher(
             .and_then(|rule| rule.member("PropertiesChanged"))
             .and_then(|rule| rule.path(MPRIS_PATH))
             .map(|rule| rule.build());
-        let Ok(rule) = rule else {
-            watching.borrow_mut().remove(&bus_name);
-            return;
-        };
-        let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &connection, Some(32)).await
-        else {
-            watching.borrow_mut().remove(&bus_name);
-            return;
-        };
-
-        refresh_player(&connection, &bus_name, &players, &sequence, &widgets, &artwork_generation)
-            .await;
-
-        while let Some(message) = stream.next().await {
-            if message.is_err() {
-                continue;
-            }
-            refresh_player(
-                &connection,
-                &bus_name,
-                &players,
-                &sequence,
-                &widgets,
-                &artwork_generation,
-            )
-            .await;
+        if let Ok(rule) = rule
+            && let Ok(stream) =
+                zbus::MessageStream::for_match_rule(rule, &connection, Some(32)).await
+        {
+            use super::refresh_queue::{RefreshQueue, drain_signals};
+            let queue = RefreshQueue::default();
+            queue.request(());
+            let signals = drain_signals(stream, |message| {
+                if message.is_ok() {
+                    queue.request(());
+                }
+            });
+            let worker = queue.run(std::time::Duration::from_millis(100), |()| {
+                refresh_player(
+                    &connection,
+                    &bus_name,
+                    &players,
+                    &sequence,
+                    &widgets,
+                    &artwork_generation,
+                )
+            });
+            let _ = futures_util::future::select(Box::pin(signals), Box::pin(worker)).await;
         }
 
-        watching.borrow_mut().remove(&bus_name);
+        if let Some(watchers) = watchers.upgrade() {
+            watchers.borrow_mut().remove(&bus_name);
+        }
         players.borrow_mut().remove(&bus_name);
         render_media(&widgets, &players, &artwork_generation);
     });
+    watching.borrow_mut().insert(name, watcher);
 }
 
 async fn refresh_player(
@@ -183,7 +189,7 @@ async fn refresh_player(
     players: &Players,
     sequence: &Cell<u64>,
     widgets: &MediaWidgets,
-    artwork_generation: &Rc<Cell<u64>>,
+    artwork_generation: &Rc<RefCell<Artwork>>,
 ) {
     let next_sequence = sequence.get().wrapping_add(1);
     sequence.set(next_sequence);
@@ -199,22 +205,33 @@ async fn refresh_player(
     render_media(widgets, players, artwork_generation);
 }
 
-fn render_media(widgets: &MediaWidgets, players: &Players, artwork_generation: &Rc<Cell<u64>>) {
+fn render_media(
+    widgets: &MediaWidgets,
+    players: &Players,
+    artwork_generation: &Rc<RefCell<Artwork>>,
+) {
     let selected = players.borrow().values().cloned().collect::<Vec<_>>();
     let selected = choose_player(&selected).cloned();
     widgets.render(selected.as_ref());
+    let key = selected.and_then(|player| Some((player.bus_name, player.art_url?)));
+    let generation = {
+        let mut artwork = artwork_generation.borrow_mut();
+        if artwork.key == key {
+            return;
+        }
+        artwork.key = key.clone();
+        artwork.generation = artwork.generation.wrapping_add(1);
+        artwork.generation
+    };
     widgets.clear_artwork();
-    artwork_generation.set(artwork_generation.get().wrapping_add(1));
-    let generation = artwork_generation.get();
-    let Some(player) = selected else { return };
-    let Some(url) = player.art_url.clone() else { return };
+    let Some((_, url)) = key else { return };
     let file = gio::File::for_uri(&url);
     let widgets = widgets.clone();
     let artwork_generation = Rc::clone(artwork_generation);
     glib::spawn_future_local(async move {
         let Ok((bytes, _etag)) = file.load_bytes_future().await else { return };
         let Ok(texture) = gdk::Texture::from_bytes(&bytes) else { return };
-        if generation == artwork_generation.get() {
+        if generation == artwork_generation.borrow().generation {
             widgets.set_artwork(&texture);
         }
     });
@@ -225,34 +242,16 @@ fn connect_action(
     action: MediaAction,
     connection: zbus::Connection,
     players: Players,
-    sequence: Rc<Cell<u64>>,
     widgets: MediaWidgets,
-    artwork_generation: Rc<Cell<u64>>,
 ) {
     button.connect_clicked(move |_| {
         let selected = players.borrow().values().cloned().collect::<Vec<_>>();
         let Some(player) = choose_player(&selected).cloned() else { return };
         let connection = connection.clone();
-        let players = Rc::clone(&players);
-        let sequence = Rc::clone(&sequence);
         let widgets = widgets.clone();
-        let artwork_generation = Rc::clone(&artwork_generation);
         glib::spawn_future_local(async move {
-            match media::send_action(&connection, &player.bus_name, action).await {
-                Ok(()) => {
-                    refresh_player(
-                        &connection,
-                        &player.bus_name,
-                        &players,
-                        &sequence,
-                        &widgets,
-                        &artwork_generation,
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    widgets.set_feedback(&format!("Media action failed: {error}"));
-                }
+            if let Err(error) = media::send_action(&connection, &player.bus_name, action).await {
+                widgets.set_feedback(&format!("Media action failed: {error}"));
             }
         });
     });

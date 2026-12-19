@@ -138,5 +138,6 @@ fn media_button(icon: &str, tooltip: &str) -> Button {
     let button = Button::from_icon_name(icon);
     button.add_css_class("cc-media-action");
     button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
     button
 }

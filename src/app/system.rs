@@ -1,8 +1,9 @@
 //! Background collector and GTK controller for generic Linux metrics.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -49,22 +50,20 @@ impl SystemCollector {
                 .map(|value| value as u64)
         });
 
-        let (cpu_usage, rx_rate, tx_rate) = match (self.previous.as_ref(), cpu, network.clone()) {
-            (Some(previous), current_cpu, Some(current_network)) => {
-                let elapsed = now.duration_since(previous.at).as_secs_f64();
-                let cpu_usage = match (previous.cpu, current_cpu) {
-                    (Some(previous), Some(current)) => cpu_usage_percent(previous, current),
-                    _ => None,
-                };
-                let (rx_rate, tx_rate) = previous
-                    .network
-                    .as_ref()
-                    .map(|previous| network_rates(&current_network, previous, elapsed))
-                    .unwrap_or((None, None));
-                (cpu_usage, rx_rate, tx_rate)
-            }
-            _ => (None, None, None),
-        };
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|sample| now.duration_since(sample.at) <= Duration::from_secs(5));
+        let cpu_usage = previous
+            .and_then(|sample| sample.cpu)
+            .zip(cpu)
+            .and_then(|(old, new)| cpu_usage_percent(old, new));
+        let (rx_rate, tx_rate) = previous
+            .and_then(|sample| Some((sample, sample.network.as_ref()?, network.as_ref()?)))
+            .map(|(sample, old, new)| {
+                network_rates(new, old, now.duration_since(sample.at).as_secs_f64())
+            })
+            .unwrap_or((None, None));
 
         self.previous = Some(CounterSample { cpu, network, at: now });
 
@@ -94,63 +93,44 @@ impl SystemCollector {
 
 /// Start the non-blocking system sampler. Filesystem reads happen on a worker
 /// thread; only the channel-draining GTK callback mutates widgets.
-pub(crate) fn setup(widgets: &PanelWidgets, panel_visible: Arc<AtomicBool>) {
+pub(crate) fn setup(widgets: &PanelWidgets) {
     let collector = Arc::new(Mutex::new(SystemCollector::default()));
-    let (sender, receiver) = mpsc::channel::<SystemSnapshot>();
-    let in_flight = Arc::new(AtomicBool::new(false));
-
+    let in_flight = Rc::new(Cell::new(false));
     let system = widgets.system.clone();
     let home = widgets.home.clone();
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        while let Ok(snapshot) = receiver.try_recv() {
-            system.render(&snapshot);
-            if let (Some(cpu), Some(used), Some(total)) = (
-                snapshot.cpu_usage_percent,
-                snapshot.memory_used_bytes,
-                snapshot.memory_total_bytes,
-            ) {
-                if let Some(memory) = format_memory_usage(used, total) {
-                    home.set_system_status(Some(&format!("CPU {cpu:.0}% · RAM {memory}")));
-                } else {
-                    home.set_system_status(Some("System metrics loading…"));
-                }
-            } else {
-                home.set_system_status(Some("System metrics loading…"));
-            }
+    let sample = move || {
+        if in_flight.replace(true) {
+            return;
         }
-        glib::ControlFlow::Continue
-    });
-
-    let schedule = {
         let collector = Arc::clone(&collector);
-        let sender = sender.clone();
-        let in_flight = Arc::clone(&in_flight);
-        move || {
-            if in_flight.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let collector = Arc::clone(&collector);
-            let sender = sender.clone();
-            let in_flight = Arc::clone(&in_flight);
-            std::thread::spawn(move || {
-                let snapshot =
-                    collector.lock().map(|mut collector| collector.sample()).unwrap_or_default();
-                let _ = sender.send(snapshot);
-                in_flight.store(false, Ordering::Release);
-            });
-        }
+        let in_flight = Rc::clone(&in_flight);
+        let system = system.clone();
+        let home = home.clone();
+        glib::spawn_future_local(async move {
+            let sample = gtk4::gio::spawn_blocking(move || {
+                collector.lock().map(|mut collector| collector.sample()).unwrap_or_default()
+            })
+            .await;
+            in_flight.set(false);
+            let snapshot = sample.unwrap_or_default();
+            system.render(&snapshot);
+            let memory = snapshot
+                .memory_used_bytes
+                .zip(snapshot.memory_total_bytes)
+                .and_then(|(used, total)| format_memory_usage(used, total));
+            let summary = match (snapshot.cpu_usage_percent, memory) {
+                (Some(cpu), Some(memory)) => format!("CPU {cpu:.0}% · RAM {memory}"),
+                (Some(cpu), None) => format!("CPU {cpu:.0}%"),
+                (None, Some(memory)) => format!("RAM {memory}"),
+                (None, None) => "System metrics unavailable".to_owned(),
+            };
+            home.set_system_status(Some(&summary));
+        });
     };
-
-    // Take one immediate sample for Home and the detail page, then sample at
-    // the requested cadence while the panel is visible.
-    schedule();
-    let schedule_periodic = schedule;
-    glib::timeout_add_local(Duration::from_secs(2), move || {
-        if panel_visible.load(Ordering::Relaxed) {
-            schedule_periodic();
-        }
-        glib::ControlFlow::Continue
-    });
+    if !gtk4::prelude::WidgetExt::is_visible(&widgets.window) {
+        sample();
+    }
+    super::poll_while_visible(&widgets.window, Duration::from_secs(2), sample);
 }
 
 fn read_file(path: &str) -> Option<String> {
@@ -225,7 +205,7 @@ fn collect_hwmon_sources(root: &Path, sources: &mut Vec<TemperatureSource>, gpu_
 }
 
 fn millidegrees_to_celsius(value: f64) -> Option<f64> {
-    let celsius = if value.abs() > 1_000.0 { value / 1_000.0 } else { value };
+    let celsius = value / 1_000.0;
     celsius.is_finite().then_some(celsius)
 }
 

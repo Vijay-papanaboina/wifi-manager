@@ -12,7 +12,7 @@ env:
 
 jobs:
   checks:
-    name: Format, lint, test, and docs
+    name: Format, lint, and test
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +20,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            dbus-daemon \
+            libgio-2.0-dev-bin \
             libgtk-4-dev \
             libgtk4-layer-shell-dev \
             libpulse-dev \
@@ -31,8 +33,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Check compilation
-        run: cargo check --locked --all-targets --all-features
       - name: Run Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run tests
@@ -47,6 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            libgio-2.0-dev-bin \
             libgtk-4-dev \
             libgtk4-layer-shell-dev \
             libpulse-dev \

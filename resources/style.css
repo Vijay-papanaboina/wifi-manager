@@ -664,8 +664,7 @@ button.cc-tile:disabled {
 
 .cc-tile-status {
   min-width: 0;
-  max-width: 100%;
-  color: rgba(255, 255, 255, 0.48);
+  color: rgba(255, 255, 255, 0.65);
   font-size: 11px;
   font-weight: 500;
 }
@@ -684,6 +683,16 @@ button.cc-tile:disabled {
 .controls-panel scale {
   min-width: 0;
   min-height: 26px;
+}
+
+.controls-panel scale value,
+.cc-volume-row scale value {
+  color: rgba(255, 255, 255, 0.80);
+}
+
+.controls-panel scale:disabled value,
+.cc-volume-row scale:disabled value {
+  color: rgba(255, 255, 255, 0.45);
 }
 
 .controls-panel button {
@@ -757,7 +766,6 @@ button.cc-tile:disabled {
 .cc-media-subtitle,
 .cc-media-feedback {
   min-width: 0;
-  max-width: 100%;
   font-size: 11px;
 }
 

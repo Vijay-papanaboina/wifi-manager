@@ -1,9 +1,6 @@
-use gtk4::glib;
 use log::{debug, info, warn};
-use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
-use std::rc::Rc;
 use zbus::{Connection, Result as ZbusResult};
 
 /// Proxy for the systemd-logind Session interface.
@@ -126,25 +123,5 @@ impl BrightnessManager {
         // Using "backlight" as the subsystem, which is standard for /sys/class/backlight
         self.proxy.set_brightness("backlight", &info.name, target).await?;
         Ok(())
-    }
-    pub(crate) fn watch_changes<F>(self: &Rc<Self>, interval_ms: u32, callback: F) -> glib::SourceId
-    where
-        F: Fn(f64) + 'static,
-    {
-        // Ensure reasonable polling interval (at least 100ms)
-        let interval_ms = interval_ms.max(100);
-        let mgr = Rc::clone(self);
-        let last_val = Rc::new(Cell::new(mgr.get_brightness_percent().unwrap_or(0.0)));
-
-        glib::timeout_add_local(std::time::Duration::from_millis(interval_ms as u64), move || {
-            if let Some(current) = mgr.get_brightness_percent() {
-                // Use a small threshold to avoid jitter
-                if (current - last_val.get()).abs() > 0.5 {
-                    last_val.set(current);
-                    callback(current);
-                }
-            }
-            glib::ControlFlow::Continue
-        })
     }
 }

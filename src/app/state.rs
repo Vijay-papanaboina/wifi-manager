@@ -4,6 +4,10 @@
 //! definition separate makes ownership and lifecycle changes easier to review.
 
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 use gtk4::glib;
@@ -21,22 +25,15 @@ pub(crate) struct PendingVpnAction {
     pub(crate) started_at: Instant,
 }
 
-/// Top-level page that currently owns the shared header status label.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ActiveTab {
-    None,
-    Wifi,
-    Bluetooth,
-}
-
 /// All mutable state owned by the GTK application controller.
 ///
 /// The controller is single-threaded (`Rc<RefCell<_>>`); asynchronous work
 /// must clone service handles and never hold a borrow across an await point.
 pub(crate) struct AppState {
-    pub(crate) wifi: WifiManager,
-    pub(crate) vpn: VpnManager,
-    pub(crate) active_tab: ActiveTab,
+    pub(crate) wifi: Option<WifiManager>,
+    pub(crate) vpn: Option<VpnManager>,
+    pub(crate) page: crate::ui::window::PanelPage,
+    pub(crate) config: crate::config::Config,
     pub(crate) networks: Vec<Network>,
     pub(crate) selected_ssid: Option<String>,
     pub(crate) bluetooth: Option<BluetoothManager>,
@@ -52,7 +49,8 @@ pub(crate) struct AppState {
     pub(crate) bt_menu_open: bool,
     pub(crate) wifi_scan_in_progress: bool,
     pub(crate) wifi_auto_scan_source: Option<glib::SourceId>,
-    pub(crate) wifi_bg_reconnect_source: Option<glib::SourceId>,
+    pub(crate) wifi_bg_reconnect_task: Option<glib::JoinHandle<()>>,
+    pub(crate) panel_visible: Arc<AtomicBool>,
     pub(crate) wifi_row_ssids: Vec<Option<String>>,
     pub(crate) wifi_pending: HashMap<String, String>,
     pub(crate) vpn_pending: HashMap<String, PendingVpnAction>,
@@ -61,10 +59,17 @@ pub(crate) struct AppState {
     pub(crate) vpn_view_active: bool,
     pub(crate) vpn_view_generation: u64,
     pub(crate) vpn_busy_count: usize,
-    pub(crate) vpn_normalizing: bool,
 }
 
 impl AppState {
+    pub(super) fn panel_is_visible(&self) -> bool {
+        self.panel_visible.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn can_refresh_wifi_list(&self) -> bool {
+        self.page == crate::ui::window::PanelPage::Wifi && self.panel_is_visible()
+    }
+
     /// Mark the VPN page active and invalidate refreshes from older visits.
     pub(crate) fn activate_vpn_view(&mut self) -> u64 {
         self.vpn_view_generation = self.vpn_view_generation.wrapping_add(1);

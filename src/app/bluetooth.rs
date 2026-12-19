@@ -63,6 +63,8 @@ fn start_bt_view(state: Rc<RefCell<AppState>>, view: BluetoothView) {
         if !tab.is_active() {
             return;
         }
+        switch.set_sensitive(true);
+        switch.set_state(powered);
         switch.set_active(powered);
 
         if !powered {
@@ -93,14 +95,19 @@ fn start_bt_view(state: Rc<RefCell<AppState>>, view: BluetoothView) {
 
 /// Set up all Bluetooth UI event handlers.
 ///
-/// Hides the BT tab entirely when no Bluetooth adapter is available.
-pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
+/// Leaves the detail page reachable when no adapter is available.
+pub(super) fn setup_bluetooth(
+    widgets: &PanelWidgets,
+    state: Rc<RefCell<AppState>>,
+    panel_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let live_widgets = widgets.clone();
     let bt_tab = widgets.bt_tab.clone();
     let bt_spinner = widgets.bt_spinner.clone();
     let bt_scroll = widgets.bt_scroll.clone();
     let bt_list_box = widgets.bt_list_box.clone();
-    let status = widgets.status_label.clone();
-    let switch = widgets.wifi_switch.clone();
+    let status = widgets.bluetooth_status_label.clone();
+    let switch = widgets.bluetooth_switch.clone();
     let scan_btn = widgets.scan_button.clone();
     let title = widgets.title_label.clone();
     let home = widgets.home.clone();
@@ -109,15 +116,22 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
         let bt = match BluetoothManager::new().await {
             Some(bt) => bt,
             None => {
-                bt_tab.set_visible(false);
+                status.set_text("Bluetooth unavailable");
+                home.set_bluetooth_status(Some("Bluetooth unavailable"));
+                bt_spinner.set_spinning(false);
                 bt_spinner.set_visible(false);
-                log::info!("No Bluetooth adapter found — BT tab hidden");
                 return;
             }
         };
 
         log::info!("Bluetooth adapter available — BT tab enabled");
         state.borrow_mut().bluetooth = Some(bt.clone());
+        super::bt_live_updates::setup_bt_live_updates(
+            &live_widgets,
+            Rc::clone(&state),
+            panel_visible,
+            bt.clone(),
+        );
 
         // Fetch the Home snapshot immediately instead of waiting for the
         // Bluetooth detail page to become active.
@@ -226,7 +240,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
             let scan_btn = scan_btn.clone();
 
             switch.connect_state_set(move |switch, enabled| {
-                if !bt_tab_c.is_active() {
+                if !bt_tab_c.is_active() || switch.state() == enabled {
                     return glib::Propagation::Proceed;
                 }
 
@@ -247,7 +261,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
                         Some(bt) => bt,
                         None => {
                             if bt_tab_c.is_active() {
-                                switch.set_active(!enabled);
+                                switch.set_active(switch.state());
                                 set_bluetooth_status(&state, &status, "Bluetooth unavailable");
                             }
                             state.borrow_mut().bt_power_transition_in_progress = false;
@@ -258,6 +272,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
 
                     match bt.set_powered(enabled).await {
                         Ok(_) => {
+                            switch.set_state(enabled);
                             if enabled {
                                 if bt_tab_c.is_active() {
                                     set_bluetooth_status(&state, &status, "Bluetooth enabled");
@@ -318,6 +333,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
                             // that is actually present after the operation.
                             let actual = bt.is_powered().await.unwrap_or(enabled);
                             if bt_tab_c.is_active() {
+                                switch.set_state(actual);
                                 switch.set_active(actual);
                             }
                         }
@@ -340,6 +356,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
                                 let _ = bt.stop_discovery().await;
                             }
                             if bt_tab_c.is_active() {
+                                switch.set_state(actual);
                                 switch.set_active(actual);
                                 set_bluetooth_status(&state, &status, "Toggle failed");
                             }
@@ -349,7 +366,7 @@ pub(super) fn setup_bluetooth(widgets: &PanelWidgets, state: Rc<RefCell<AppState
                     switch.set_sensitive(true);
                 });
 
-                glib::Propagation::Proceed
+                glib::Propagation::Stop
             });
         }
 

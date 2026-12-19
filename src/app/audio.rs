@@ -5,7 +5,7 @@
 //! through it, so a missing server produces one honest unavailable state and
 //! never creates competing subscriptions.
 
-use gtk4::{glib, prelude::*};
+use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -145,22 +145,7 @@ pub(crate) fn setup(widgets: &PanelWidgets) {
         }
     };
 
-    if !state.borrow().terminal_unavailable {
-        state.borrow_mut().available = true;
-    }
     wire_actions(&view, &display, Rc::clone(&state), &updates, Rc::clone(&manager));
-
-    // The manager is retained by the action closures.  This weak watchdog is
-    // useful when a panel is rebuilt during a GTK application reload: it does
-    // not introduce another audio connection or subscription.
-    let manager_weak = Rc::downgrade(&manager);
-    glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
-        if manager_weak.upgrade().is_some() {
-            glib::ControlFlow::Continue
-        } else {
-            glib::ControlFlow::Break
-        }
-    });
 }
 
 fn wire_actions(
@@ -487,6 +472,7 @@ fn set_current_device(
 ) {
     let Some(device) = device else {
         name.set_text("No device selected");
+        name.set_tooltip_text(None);
         mute.set_icon_name(match kind {
             AudioDeviceKind::Input => MUTED_MICROPHONE_ICON,
             AudioDeviceKind::Output => MUTED_VOLUME_ICON,
@@ -500,6 +486,7 @@ fn set_current_device(
     };
 
     name.set_text(&device_status_label(device));
+    name.set_tooltip_text(Some(&device.label));
     mute.set_icon_name(volume_icon(device));
     mute.set_sensitive(true);
     scale_update.set(true);

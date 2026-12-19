@@ -22,27 +22,25 @@ type ToggleFn = Arc<dyn Fn(bool) + Send + Sync>;
 pub(crate) struct PanelState {
     /// Whether the panel is currently visible.
     pub(crate) visible: Arc<AtomicBool>,
-    /// Flag set by show() — polled by GTK main thread to trigger scan-on-show.
-    pub(crate) scan_requested: Arc<AtomicBool>,
-    /// Flag set by reload() — polled by GTK main thread to reload config/CSS.
-    pub(crate) reload_requested: Arc<AtomicBool>,
+    reload_fn: Arc<dyn Fn() + Send + Sync>,
     /// Callback to toggle visibility — dispatches to GTK main thread.
     toggle_fn: ToggleFn,
 }
 
 impl PanelState {
-    pub(crate) fn new(toggle_fn: impl Fn(bool) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(
+        toggle_fn: impl Fn(bool) + Send + Sync + 'static,
+        reload_fn: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             visible: Arc::new(AtomicBool::new(false)),
-            scan_requested: Arc::new(AtomicBool::new(false)),
-            reload_requested: Arc::new(AtomicBool::new(false)),
+            reload_fn: Arc::new(reload_fn),
             toggle_fn: Arc::new(toggle_fn),
         }
     }
 
     pub(crate) fn show(&self) {
         self.visible.store(true, Ordering::Relaxed);
-        self.scan_requested.store(true, Ordering::Relaxed);
         (self.toggle_fn)(true);
     }
 
@@ -88,7 +86,7 @@ impl DaemonInterface {
     /// Reload config and CSS.
     fn reload(&self) {
         log::info!("D-Bus Reload() called");
-        self.state.reload_requested.store(true, Ordering::Relaxed);
+        (self.state.reload_fn)();
     }
 
     /// Check if the panel is visible.

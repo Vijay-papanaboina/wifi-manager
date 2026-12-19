@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use futures_channel::oneshot;
 use memmap2::MmapMut;
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::{
@@ -102,9 +103,14 @@ pub(crate) const NIGHT_MODE_INIT_TIMEOUT: std::time::Duration =
 /// - `wlr-gamma-control` (Sway, Hyprland, River, other wlroots compositors)
 /// - KDE Plasma Night Light (KWin does not implement `wlr-gamma-control`)
 pub(crate) struct NightModeManager {
-    sender: Option<mpsc::Sender<f64>>,
+    sender: Option<mpsc::Sender<TemperatureRequest>>,
     worker_handle: Option<thread::JoinHandle<()>>,
     external_state: Option<NightModeState>,
+}
+
+struct TemperatureRequest {
+    warmth: Option<f64>,
+    reply: oneshot::Sender<Result<(), String>>,
 }
 
 /// Night Mode state owned by the desktop rather than by this app
@@ -140,14 +146,8 @@ impl NightModeManager {
         let (tx, rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel();
 
-        // Initial temperature
-        let initial_temp = 6500.0;
-        let current_temp =
-            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(initial_temp as u32));
-        let thread_temp = std::sync::Arc::clone(&current_temp);
-
         let handle = thread::spawn(move || {
-            if let Err(e) = run_wayland_thread(rx, init_tx, initial_temp, thread_temp) {
+            if let Err(e) = run_wayland_thread(rx, init_tx) {
                 log::error!("Night mode wayland thread exited: {}", e);
             }
         });
@@ -175,16 +175,15 @@ impl NightModeManager {
         Ok(NightModeManager { sender: Some(tx), worker_handle: Some(handle), external_state })
     }
 
-    /// Sends a new color temperature (in Kelvin) down the channel to the worker thread.
-    pub(crate) fn set_temperature(&self, temp: f64) -> Result<(), mpsc::SendError<f64>> {
-        if let Some(tx) = &self.sender {
-            match tx.send(temp) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e),
-            }
-        } else {
-            Err(mpsc::SendError(temp))
-        }
+    /// Apply a warm temperature or switch Night Mode off, and return the backend result.
+    pub(crate) async fn apply(&self, warmth: Option<f64>) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or("Night Mode worker is unavailable")?
+            .send(TemperatureRequest { warmth, reply })
+            .map_err(|_| "Night Mode worker stopped")?;
+        result.await.map_err(|_| "Night Mode worker stopped".to_owned())?
     }
 
     /// State read from the desktop at startup, if the desktop owns Night Mode.
@@ -246,10 +245,8 @@ fn color_temp_to_rgb(temp: f64) -> (f64, f64, f64) {
 /// Runs the blocking event queue in the background. Listens for temperature changes
 /// via MPSC and translates them into live Wayland gamma adjustments.
 fn run_wayland_thread(
-    rx: mpsc::Receiver<f64>,
+    rx: mpsc::Receiver<TemperatureRequest>,
     init_tx: mpsc::Sender<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
-    initial_temp: f64,
-    current_temp: std::sync::Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -291,41 +288,28 @@ fn run_wayland_thread(
         return Err("Failed roundtrip for sizes".into());
     }
 
-    // Inform main thread that initialization succeeded.
+    if state.gamma_sizes.is_empty() {
+        let _ = init_tx.send(Err("No display output accepts gamma control".into()));
+        return Err("No display output accepts gamma control".into());
+    }
     let _ = init_tx.send(Ok(()));
 
-    // Apply initial temperature, or use an incoming slider update if one arrived during boot
-    let applied_temp = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-        Ok(temp) => temp,
-        Err(_) => initial_temp,
-    };
-
-    // Keep File Descriptors for the applied gamma ramps alive for the compositor's lifetime
+    // Keep the current ramp files alive while the compositor uses them.
     let mut _active_gamma_files = Vec::new();
-    match apply_gamma_ramps(&state, applied_temp) {
-        Ok(files) => {
-            let _ = event_queue.roundtrip(&mut state);
-            _active_gamma_files = files;
-            current_temp.store(applied_temp.round() as u32, std::sync::atomic::Ordering::SeqCst);
-        }
-        Err(e) => {
-            log::warn!("Failed to apply initial gamma ramps (temp: {}): {}", applied_temp, e);
-        }
-    }
-
     loop {
-        // We do a brief dispatch to handle ping/pongs but mainly block on rx with a timeout.
-        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(temp) => match apply_gamma_ramps(&state, temp) {
-                Ok(files) => {
-                    let _ = event_queue.roundtrip(&mut state);
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(request) => {
+                let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    let files = apply_gamma_ramps(&state, request.warmth.unwrap_or(6500.0))?;
+                    event_queue.roundtrip(&mut state)?;
+                    if state.gamma_sizes.is_empty() {
+                        return Err("Display rejected gamma control".into());
+                    }
                     _active_gamma_files = files;
-                    current_temp.store(temp.round() as u32, std::sync::atomic::Ordering::SeqCst);
-                }
-                Err(e) => {
-                    log::warn!("Failed to apply gamma ramps: {}", e);
-                }
-            },
+                    Ok(())
+                })();
+                let _ = request.reply.send(result.map_err(|error| error.to_string()));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Keep connection alive, dispatch any pending events from compositor
                 let _ = event_queue.dispatch_pending(&mut state);
@@ -736,18 +720,11 @@ impl KdeNightLight {
     }
 }
 
-/// Worker loop: waits for a request, collapses any requests that piled up
-/// while the previous one was being written, then applies only the latest.
-/// This gives live feedback while dragging without flooding kwriteconfig6.
-fn run_kde_thread(rx: mpsc::Receiver<f64>) {
+fn run_kde_thread(rx: mpsc::Receiver<TemperatureRequest>) {
     let mut kde = KdeNightLight::default();
-    while let Ok(mut temp) = rx.recv() {
-        while let Ok(newer) = rx.try_recv() {
-            temp = newer;
-        }
-        if let Err(e) = kde.apply(temp) {
-            log::warn!("Failed to apply KDE Night Light ({temp}K): {e}");
-        }
+    while let Ok(request) = rx.recv() {
+        let result = kde.apply(request.warmth.unwrap_or(f64::from(KDE_NEUTRAL_KELVIN)));
+        let _ = request.reply.send(result.map_err(|error| error.to_string()));
     }
 }
 

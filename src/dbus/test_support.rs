@@ -123,6 +123,10 @@ pub(crate) struct FakeNetworkManager {
 
 impl FakeNetworkManager {
     pub(crate) async fn start() -> TestResult<Self> {
+        Self::start_with_state(30).await
+    }
+
+    async fn start_with_state(state: u32) -> TestResult<Self> {
         let bus = PrivateBus::start()?;
         let access_points = Arc::new(Mutex::new(Vec::new()));
         let burst = Arc::new(Mutex::new(None));
@@ -131,7 +135,7 @@ impl FakeNetworkManager {
         let service = Builder::address(bus.address.as_str())?
             .name(NETWORK_MANAGER_NAME)?
             .serve_at(NETWORK_MANAGER_PATH, FakeNetworkManagerRoot { device_path })?
-            .serve_at(WIFI_DEVICE_PATH, FakeDevice)?
+            .serve_at(WIFI_DEVICE_PATH, FakeDevice { state })?
             .serve_at(WIFI_DEVICE_PATH, FakeWireless { access_points: Arc::clone(&access_points) })?
             .serve_at(
                 SETTINGS_PATH,
@@ -267,13 +271,20 @@ impl FakeNetworkManagerRoot {
     }
 }
 
-struct FakeDevice;
+struct FakeDevice {
+    state: u32,
+}
 
 #[interface(name = "org.freedesktop.NetworkManager.Device")]
 impl FakeDevice {
     #[zbus(property)]
     fn device_type(&self) -> u32 {
         2
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        self.state
     }
 
     #[zbus(property)]
@@ -467,6 +478,18 @@ mod tests {
                 }
             })
         })?
+    }
+
+    #[test]
+    fn reconnect_requires_an_available_disconnected_device() -> TestResult<()> {
+        zbus::block_on(async {
+            for state in [10, 20, 30, 40, 70, 100, 110] {
+                let fake = FakeNetworkManager::start_with_state(state).await?;
+                let wifi = WifiManager::from_connection(fake.client_connection()).await?;
+                assert_eq!(wifi.is_disconnected().await?, state == 30, "device state {state}");
+            }
+            Ok(())
+        })
     }
 
     #[test]

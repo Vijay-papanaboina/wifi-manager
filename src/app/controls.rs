@@ -45,7 +45,7 @@ fn slider_to_kelvin(val: f64, max: f64) -> f64 {
     let t = (val / max).clamp(0.0, 1.0);
     let t_smooth = smoothstep(t);
     let range = NEUTRAL_TEMP_KELVIN - MIN_TEMP_KELVIN;
-    NEUTRAL_TEMP_KELVIN - (t_smooth * range)
+    warm_temperature(NEUTRAL_TEMP_KELVIN - (t_smooth * range))
 }
 
 fn kelvin_to_slider(kelvin: f64, max: f64) -> f64 {
@@ -69,212 +69,229 @@ pub(crate) fn setup_controls(widgets: &PanelWidgets) {
         suspend: crate::controls::power::suspend,
         logout: crate::controls::power::logout,
     });
-    let brightness_scale = widgets.controls.brightness_scale().clone();
-    let brightness_btn = widgets.controls.brightness_btn().clone();
-    let night_mode_scale = widgets.controls.night_mode_scale().clone();
-    let night_mode_btn = widgets.controls.night_mode_btn().clone();
+    setup_brightness(widgets);
+    setup_night_mode(widgets);
+}
 
-    // Load persisted dynamic state
-    let state_store = Rc::new(RefCell::new(AppStateStore::load()));
-
-    // Formatter for brightness and volume
-    let percent_formatter = |_: &Scale, val: f64| -> String { format!("{}%", val.round() as i32) };
-
-    // ── Brightness ───────────────────────────────────────────────
-    let b_scale = brightness_scale.clone();
-    b_scale.set_format_value_func(percent_formatter);
+fn setup_brightness(widgets: &PanelWidgets) {
+    let scale = widgets.controls.brightness_scale().clone();
+    let button = widgets.controls.brightness_btn().clone();
+    let window = widgets.window.downgrade();
+    scale.set_sensitive(false);
+    button.set_sensitive(false);
+    scale.set_format_value_func(|_, value| format!("{value:.0}%"));
+    scale.set_tooltip_text(Some("Checking display backlight…"));
 
     glib::spawn_future_local(async move {
-        match BrightnessManager::new().await {
-            Ok(manager) => {
-                let manager = Rc::new(manager);
-                let is_updating_ui = Rc::new(Cell::new(false));
+        let manager = BrightnessManager::new().await;
+        let Ok(manager) = manager else {
+            button.set_tooltip_text(Some("Brightness control unavailable"));
+            scale.set_tooltip_text(Some("Brightness control unavailable"));
+            return;
+        };
+        let Some(initial) = manager.get_brightness_percent() else {
+            button.set_tooltip_text(Some("No readable display backlight"));
+            scale.set_tooltip_text(Some("No readable display backlight"));
+            return;
+        };
+        let Some(window) = window.upgrade() else { return };
+        let manager = Rc::new(manager);
+        let updating = Rc::new(Cell::new(false));
+        let pending = Rc::new(RefCell::new(None::<glib::SourceId>));
+        scale.set_value(initial);
+        scale.set_sensitive(true);
+        button.set_sensitive(true);
 
-                // Set initial value
-                if let Some(pct) = manager.get_brightness_percent() {
-                    is_updating_ui.set(true);
-                    b_scale.set_value(pct);
-                    is_updating_ui.set(false);
+        let synchronize = {
+            let updating = Rc::clone(&updating);
+            let manager = Rc::clone(&manager);
+            let scale = scale.downgrade();
+            let pending = Rc::clone(&pending);
+            move || {
+                if pending.borrow().is_none()
+                    && let Some(scale) = scale.upgrade()
+                    && scale.is_sensitive()
+                    && let Some(actual) = manager.get_brightness_percent()
+                    && (scale.value() - actual).abs() > 0.5
+                {
+                    updating.set(true);
+                    scale.set_value(actual);
+                    updating.set(false);
                 }
+            }
+        };
+        super::poll_while_visible(&window, std::time::Duration::from_millis(250), synchronize);
 
-                // Start watching for external brightness changes
-                let is_updating_ui_watcher = Rc::clone(&is_updating_ui);
-                let b_scale_watcher = b_scale.clone();
-                manager.watch_changes(250, move |val| {
-                    is_updating_ui_watcher.set(true);
-                    b_scale_watcher.set_value(val);
-                    is_updating_ui_watcher.set(false);
-                });
-
-                // Listen for UI slider changes -> tell backend (debounced)
-                let mgr_clone = Rc::clone(&manager);
-                let is_updating_ui_slider = Rc::clone(&is_updating_ui);
-                let pending_source: Rc<RefCell<Option<glib::SourceId>>> =
-                    Rc::new(RefCell::new(None));
-
-                b_scale.connect_value_changed(move |scale: &gtk4::Scale| {
-                    if is_updating_ui_slider.get() {
-                        return;
-                    }
-                    let val = scale.value();
-
-                    if let Some(source_id) = pending_source.borrow_mut().take() {
-                        source_id.remove();
-                    }
-
-                    let mgr = Rc::clone(&mgr_clone);
-                    let pending_clone = Rc::clone(&pending_source);
-
-                    let new_source =
-                        glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-                            let mgr_inner = Rc::clone(&mgr);
-                            glib::spawn_future_local(async move {
-                                if let Err(e) = mgr_inner.set_brightness_percent(val).await {
-                                    log::warn!("Failed to set brightness: {}", e);
-                                }
-                            });
-                            pending_clone.borrow_mut().take();
-                            glib::ControlFlow::Break
-                        });
-
-                    *pending_source.borrow_mut() = Some(new_source);
-                });
-
-                // ── Brightness icon button: set to 1% ──────
-                let mgr_btn = Rc::clone(&manager);
-                let b_scale_ref = brightness_scale.clone();
-
-                brightness_btn.connect_clicked(move |_btn| {
-                    b_scale_ref.set_value(1.0);
-                    let mgr_inner = Rc::clone(&mgr_btn);
+        scale.connect_value_changed(move |scale| {
+            if updating.get() || !scale.is_sensitive() {
+                return;
+            }
+            if let Some(source) = pending.borrow_mut().take() {
+                source.remove();
+            }
+            let target = scale.value();
+            let manager = Rc::clone(&manager);
+            let pending_for_timer = Rc::clone(&pending);
+            let updating = Rc::clone(&updating);
+            let scale = scale.downgrade();
+            let source =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                    pending_for_timer.borrow_mut().take();
+                    let Some(scale) = scale.upgrade() else { return };
+                    scale.set_sensitive(false);
                     glib::spawn_future_local(async move {
-                        let _ = mgr_inner.set_brightness_percent(1.0).await;
+                        if let Err(error) = manager.set_brightness_percent(target).await {
+                            log::warn!("Could not set brightness: {error}");
+                            scale.set_tooltip_text(Some(&format!(
+                                "Could not set brightness: {error}"
+                            )));
+                            if let Some(actual) = manager.get_brightness_percent() {
+                                updating.set(true);
+                                scale.set_value(actual);
+                                updating.set(false);
+                            }
+                        } else {
+                            scale.set_tooltip_text(Some("Display brightness"));
+                        }
+                        scale.set_sensitive(true);
                     });
                 });
+            *pending.borrow_mut() = Some(source);
+        });
+        button.connect_clicked(move |_| {
+            if scale.is_sensitive() {
+                scale.set_value(BrightnessManager::MIN_BRIGHTNESS_PERCENT);
             }
-            Err(e) => log::error!("Failed to initialize BrightnessManager: {}", e),
-        }
+        });
+    });
+}
+
+fn setup_night_mode(widgets: &PanelWidgets) {
+    let scale = widgets.controls.night_mode_scale().clone();
+    let button = widgets.controls.night_mode_btn().clone();
+    let store = Rc::new(RefCell::new(AppStateStore::load()));
+    button.set_sensitive(false);
+    scale.set_format_value_func(|scale, value| {
+        format!("{:.0}K", slider_to_kelvin(value, scale.adjustment().upper()))
     });
 
-    // ── Night Mode ───────────────────────────────────────────────
-    let n_scale = night_mode_scale.clone();
-    let store_nm = Rc::clone(&state_store);
-
-    n_scale.set_format_value_func(move |scale, val| -> String {
-        let max = scale.adjustment().upper();
-        let kelvin = slider_to_kelvin(val, max);
-        format!("{}K", kelvin.round() as i32)
-    });
-
-    night_mode_btn.set_sensitive(false);
     glib::spawn_future_local(async move {
-        let result = gtk4::gio::spawn_blocking(|| {
-            NightModeManager::new().map_err(|error| error.to_string())
-        })
-        .await
-        .unwrap_or_else(|_| Err("Night Mode initialization task failed".to_owned()));
-        match result {
-            Ok(manager) => {
-                let manager = Rc::new(manager);
-                night_mode_btn.set_sensitive(true);
+        let result =
+            gtk4::gio::spawn_blocking(|| NightModeManager::new().map_err(|e| e.to_string()))
+                .await
+                .unwrap_or_else(|_| Err("Night Mode initialization failed".to_owned()));
+        let manager = match result {
+            Ok(manager) => Rc::new(manager),
+            Err(error) => {
+                log::warn!("Night Mode unavailable: {error}");
+                button.set_tooltip_text(Some(&error));
+                scale.set_tooltip_text(Some(&error));
+                return;
+            }
+        };
+        if let Some(external) = manager.external_state() {
+            let mut store = store.borrow_mut();
+            store.night_mode.enabled = external.enabled;
+            store.night_mode.temperature = warm_temperature(external.temperature);
+        } else {
+            let initial = {
+                let store = store.borrow();
+                store.night_mode.enabled.then(|| warm_temperature(store.night_mode.temperature))
+            };
+            if let Some(initial) = initial
+                && let Err(error) = manager.apply(Some(initial)).await
+            {
+                store.borrow_mut().night_mode.enabled = false;
+                log::warn!("Could not restore Night Mode: {error}");
+            }
+        }
+        render_night_mode(&button, &scale, &store.borrow());
 
-                // Seed the selectable preference from KDE without applying it.
-                // The wlr backend continues to use the app's saved state.
-                let external = manager.external_state();
-                let (night_enabled, night_temp) = match external {
-                    Some(state) => {
-                        let temperature = warm_temperature(state.temperature);
-                        let mut store = store_nm.borrow_mut();
-                        store.night_mode.enabled = state.enabled;
-                        store.night_mode.temperature = temperature;
-                        store.save();
-                        (state.enabled, temperature)
-                    }
-                    None => {
-                        let store = store_nm.borrow();
-                        (store.night_mode.enabled, store.night_mode.temperature)
-                    }
+        // Debounce the slider and persist only temperatures accepted by the backend.
+        let pending = Rc::new(RefCell::new(None::<glib::SourceId>));
+        let apply = Rc::new({
+            let manager = Rc::clone(&manager);
+            let store = Rc::clone(&store);
+            let button = button.downgrade();
+            let scale = scale.downgrade();
+            move |warmth| {
+                let (Some(button), Some(scale)) = (button.upgrade(), scale.upgrade()) else {
+                    return;
                 };
-
-                let max = n_scale.adjustment().upper();
-                n_scale.set_value(kelvin_to_slider(night_temp, max));
-                let icon_config = Config::load();
-
-                if night_enabled {
-                    n_scale.set_sensitive(true);
-                    controls_panel::set_button_glyph(
-                        &night_mode_btn,
-                        &icon_config.night_mode_on_icon,
-                    );
-                    // State read from the desktop is already applied there.
-                    if external.is_none()
-                        && let Err(e) = manager.set_temperature(night_temp)
-                    {
-                        log::warn!("Failed to apply initial night mode temperature: {}", e);
-                    }
-                } else {
-                    controls_panel::set_button_glyph(
-                        &night_mode_btn,
-                        &icon_config.night_mode_off_icon,
-                    );
-                }
-
-                // ── Moon button: toggle Night Mode on/off ────────────────
-                let mgr_btn = Rc::clone(&manager);
-                let n_scale_btn = n_scale.clone();
-                let store_btn = Rc::clone(&state_store);
-
-                night_mode_btn.connect_clicked(move |btn| {
-                    let currently_enabled = n_scale_btn.is_sensitive();
-                    let new_enabled = !currently_enabled;
-
-                    if new_enabled {
-                        let temp = warm_temperature(store_btn.borrow().night_mode.temperature);
-                        store_btn.borrow_mut().night_mode.temperature = temp;
-                        let max = n_scale_btn.adjustment().upper();
-                        n_scale_btn.set_value(kelvin_to_slider(temp, max));
-                        n_scale_btn.set_sensitive(true);
-                        let config = Config::load();
-                        controls_panel::set_button_glyph(btn, &config.night_mode_on_icon);
-                        if let Err(e) = mgr_btn.set_temperature(temp) {
-                            log::warn!("Failed to enable night mode: {}", e);
+                button.set_sensitive(false);
+                scale.set_sensitive(false);
+                let manager = Rc::clone(&manager);
+                let store = Rc::clone(&store);
+                glib::spawn_future_local(async move {
+                    let result = manager.apply(warmth).await;
+                    if result.is_ok() {
+                        let mut store = store.borrow_mut();
+                        store.night_mode.enabled = warmth.is_some();
+                        if let Some(temperature) = warmth {
+                            store.night_mode.temperature = temperature;
                         }
-                    } else {
-                        n_scale_btn.set_sensitive(false);
-                        let config = Config::load();
-                        controls_panel::set_button_glyph(btn, &config.night_mode_off_icon);
-                        if let Err(e) = mgr_btn.set_temperature(NEUTRAL_TEMP_KELVIN) {
-                            log::warn!("Failed to disable night mode: {}", e);
-                        }
+                        store.save();
                     }
-
-                    let mut store = store_btn.borrow_mut();
-                    store.night_mode.enabled = new_enabled;
-                    store.save();
-                });
-
-                // ── Slider drag: update temperature and persist ───────────
-                let mgr_slider = Rc::clone(&manager);
-                let store_slider = Rc::clone(&state_store);
-
-                n_scale.connect_value_changed(move |scale: &gtk4::Scale| {
-                    if !scale.is_sensitive() {
-                        return;
+                    render_night_mode(&button, &scale, &store.borrow());
+                    if let Err(error) = result {
+                        log::warn!("Could not apply Night Mode: {error}");
+                        button.set_tooltip_text(Some(&error));
+                        scale.set_tooltip_text(Some(&error));
                     }
-                    let val = scale.value();
-                    let max = scale.adjustment().upper();
-                    let kelvin = slider_to_kelvin(val, max);
-                    if let Err(e) = mgr_slider.set_temperature(kelvin) {
-                        log::warn!("Failed to set night mode temperature: {}", e);
-                    }
-                    let mut store = store_slider.borrow_mut();
-                    store.night_mode.temperature = kelvin;
-                    store.save();
                 });
             }
-            Err(e) => log::error!("Failed to init NightModeManager: {}", e),
-        }
+        });
+
+        let apply_toggle = Rc::clone(&apply);
+        let pending_toggle = Rc::clone(&pending);
+        button.connect_clicked(move |_| {
+            if let Some(source) = pending_toggle.borrow_mut().take() {
+                source.remove();
+            }
+            let warmth = {
+                let store = store.borrow();
+                (!store.night_mode.enabled).then(|| warm_temperature(store.night_mode.temperature))
+            };
+            apply_toggle(warmth);
+        });
+        scale.connect_value_changed(move |scale| {
+            if !scale.is_sensitive() {
+                return;
+            }
+            if let Some(source) = pending.borrow_mut().take() {
+                source.remove();
+            }
+            let warmth = slider_to_kelvin(scale.value(), scale.adjustment().upper());
+            let pending_for_timer = Rc::clone(&pending);
+            let apply = Rc::clone(&apply);
+            let source =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    pending_for_timer.borrow_mut().take();
+                    apply(Some(warmth));
+                });
+            *pending.borrow_mut() = Some(source);
+        });
     });
+}
+
+fn render_night_mode(button: &gtk4::Button, scale: &Scale, store: &AppStateStore) {
+    let enabled = store.night_mode.enabled;
+    scale.set_sensitive(false);
+    scale.set_value(kelvin_to_slider(
+        warm_temperature(store.night_mode.temperature),
+        scale.adjustment().upper(),
+    ));
+    let config = Config::load();
+    let icon = if enabled { &config.night_mode_on_icon } else { &config.night_mode_off_icon };
+    controls_panel::set_button_glyph(button, icon);
+    button.set_tooltip_text(Some(if enabled {
+        "Turn Night Mode off"
+    } else {
+        "Turn Night Mode on"
+    }));
+    scale.set_tooltip_text(Some("Night Mode color temperature"));
+    scale.set_sensitive(enabled);
+    button.set_sensitive(true);
 }
 
 #[cfg(test)]
@@ -295,7 +312,7 @@ mod tests {
 
     #[test]
     fn temperature_mapping_has_expected_endpoints() {
-        assert!((slider_to_kelvin(0.0, 3500.0) - NEUTRAL_TEMP_KELVIN).abs() < f64::EPSILON);
+        assert!((slider_to_kelvin(0.0, 3500.0) - (NEUTRAL_TEMP_KELVIN - 1.0)).abs() < f64::EPSILON);
         assert!((slider_to_kelvin(3500.0, 3500.0) - MIN_TEMP_KELVIN).abs() < f64::EPSILON);
         assert!((kelvin_to_slider(NEUTRAL_TEMP_KELVIN, 3500.0)).abs() < 1e-6);
         assert!((kelvin_to_slider(MIN_TEMP_KELVIN, 3500.0) - 3500.0).abs() < 1e-6);
@@ -306,7 +323,7 @@ mod tests {
         let warm = slider_to_kelvin(2500.0, 3500.0);
         let warmer = slider_to_kelvin(3000.0, 3500.0);
         assert!(warmer < warm);
-        assert_eq!(slider_to_kelvin(-1.0, 3500.0), NEUTRAL_TEMP_KELVIN);
+        assert_eq!(slider_to_kelvin(-1.0, 3500.0), NEUTRAL_TEMP_KELVIN - 1.0);
         assert_eq!(slider_to_kelvin(4000.0, 3500.0), MIN_TEMP_KELVIN);
     }
 }

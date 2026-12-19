@@ -75,8 +75,9 @@ pub(super) fn setup_vpn(
     let networks_tab = widgets.wifi_networks_tab.clone();
     let vpn_tab = widgets.wifi_vpn_tab.clone();
     let scan_btn = widgets.scan_button.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.vpn_status_label.clone();
     let wifi_list_box = widgets.network_list_box.clone();
+    let wifi_status = widgets.wifi_status_label.clone();
     let vpn_import_btn = widgets.vpn_import_button.clone();
     let vpn_open_btn = widgets.vpn_open_button.clone();
 
@@ -138,7 +139,7 @@ pub(super) fn setup_vpn(
         let wifi_tab = wifi_tab.clone();
         let wifi_list_box = wifi_list_box.clone();
         let scan_btn = scan_btn.clone();
-        let status = status.clone();
+        let status = wifi_status.clone();
         move |btn| {
             if !btn.is_active() {
                 return;
@@ -147,7 +148,7 @@ pub(super) fn setup_vpn(
             deactivate_vpn_view(&state);
             stop_vpn_refresh(&state);
 
-            scan_btn.set_sensitive(true);
+            scan_btn.set_sensitive(state.borrow().wifi.is_some());
             scan_btn.set_tooltip_text(Some("Scan for networks"));
 
             if wifi_tab.is_active() {
@@ -210,6 +211,7 @@ pub(super) fn start_vpn_refresh(
     vpn_tab: gtk4::ToggleButton,
     view: VpnView,
 ) {
+    let Some(vpn) = state.borrow().vpn.clone() else { return };
     let view_token = ensure_vpn_view_active(&state);
     if state.borrow().vpn_refresh_source.is_some() {
         return;
@@ -231,8 +233,7 @@ pub(super) fn start_vpn_refresh(
         let vpn_tab = vpn_tab.clone();
         let view = view.clone();
         async move {
-            let wifi = state.borrow().wifi.clone();
-            let nm = match NetworkManagerProxy::new(wifi.connection()).await {
+            let nm = match NetworkManagerProxy::new(vpn.connection()).await {
                 Ok(nm) => nm,
                 Err(e) => {
                     log::warn!("VPN signal subscription failed: {e}");
@@ -298,8 +299,8 @@ pub(super) async fn refresh_vpn_list(state: Rc<RefCell<AppState>>, view: VpnView
         st.vpn_view_generation
     };
     let VpnView { window, list_box, status, spinner, scrolled, import_btn, open_btn } = view;
+    let Some(vpn) = state.borrow().vpn.clone() else { return };
     begin_vpn_work(&state, &import_btn, &open_btn);
-    let vpn = state.borrow().vpn.clone();
 
     let profiles = match vpn.list_profiles().await {
         Ok(p) => p,
@@ -364,12 +365,6 @@ pub(super) async fn refresh_vpn_list(state: Rc<RefCell<AppState>>, view: VpnView
         return;
     }
 
-    enforce_single_active_vpn(&state, &status, &active_by_conn, view_token).await;
-    if !is_current_vpn_view(&state, view_token) {
-        end_vpn_work(&state, &import_btn, &open_btn);
-        return;
-    }
-
     update_vpn_header_status(&status, &profiles, &active_by_conn);
 
     let action_view = VpnView {
@@ -399,7 +394,7 @@ pub(super) async fn refresh_vpn_list(state: Rc<RefCell<AppState>>, view: VpnView
                     return;
                 }
 
-                let vpn = state.borrow().vpn.clone();
+                let Some(vpn) = state.borrow().vpn.clone() else { return };
                 begin_vpn_work(&state, &import_btn, &open_btn);
                 let mut operation_succeeded = true;
 
@@ -545,7 +540,7 @@ pub(super) async fn refresh_vpn_list(state: Rc<RefCell<AppState>>, view: VpnView
                 let conn_path = conn_path.clone();
                 let name = name.clone();
                 glib::spawn_future_local(async move {
-                    let vpn = state.borrow().vpn.clone();
+                    let Some(vpn) = state.borrow().vpn.clone() else { return };
                     begin_vpn_work(&state, &import_btn, &open_btn);
                     let active_path = {
                         let st = state.borrow();
@@ -643,52 +638,4 @@ pub(super) fn update_vpn_action_buttons(
     let busy = state.borrow().vpn_busy_count > 0;
     import_btn.set_sensitive(!busy);
     open_btn.set_sensitive(!busy);
-}
-
-async fn enforce_single_active_vpn(
-    state: &Rc<RefCell<AppState>>,
-    status: &gtk4::Label,
-    active_by_conn: &std::collections::HashMap<String, crate::domain::vpn::VpnActive>,
-    view_token: u64,
-) {
-    let mut connected: Vec<(String, String)> = active_by_conn
-        .iter()
-        .filter(|(_, v)| v.is_connected())
-        .map(|(conn_path, active)| (conn_path.clone(), active.active_path.clone()))
-        .collect();
-    if connected.len() <= 1
-        || state.borrow().vpn_normalizing
-        || !is_current_vpn_view(state, view_token)
-    {
-        return;
-    }
-
-    connected.sort_by(|a, b| a.0.cmp(&b.0));
-    let keep_conn = connected[0].0.clone();
-    let disconnect_paths: Vec<String> = connected
-        .into_iter()
-        .filter(|(conn_path, _)| conn_path != &keep_conn)
-        .map(|(_, active_path)| active_path)
-        .collect();
-
-    state.borrow_mut().vpn_normalizing = true;
-    let vpn = state.borrow().vpn.clone();
-    for active_path in disconnect_paths {
-        if !is_current_vpn_view(state, view_token) {
-            break;
-        }
-        if let Err(e) = vpn.disconnect(&active_path).await {
-            log::warn!("VPN normalization disconnect failed: {e}");
-            set_vpn_status(
-                state,
-                status,
-                view_token,
-                &format!("VPN normalize failed: {}", humanize_vpn_error(&e.to_string())),
-            );
-        }
-    }
-    if is_current_vpn_view(state, view_token) {
-        status.set_text("Multiple VPNs detected; normalized to one active profile");
-    }
-    state.borrow_mut().vpn_normalizing = false;
 }

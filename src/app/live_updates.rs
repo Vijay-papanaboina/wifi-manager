@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::dbus::network_manager::WifiManager;
+use crate::dbus::network_manager::{NM_DEVICE_STATE_DISCONNECTED, WifiManager};
 use crate::ui::{
     home::{HomeWidgets, TileState},
     window::PanelWidgets,
@@ -16,10 +16,6 @@ use super::refresh_queue::{RefreshKind, RefreshQueue, drain_signals};
 use super::{AppState, get_wifi, refresh_list};
 
 /// Refresh only the Home Wi-Fi tile from the current NetworkManager snapshot.
-///
-/// The compatibility status sink belongs to whichever detail page is active,
-/// so Home updates use their own typed handle and never affect Wi-Fi or
-/// Bluetooth detail status text.
 async fn refresh_home_wifi_snapshot(wifi: &WifiManager, home: &HomeWidgets) {
     let enabled = match wifi.is_wifi_enabled().await {
         Ok(enabled) => enabled,
@@ -59,13 +55,9 @@ async fn refresh_home_wifi_snapshot(wifi: &WifiManager, home: &HomeWidgets) {
 /// - Wireless AccessPointAdded/Removed — fires when APs appear/disappear
 ///
 /// On any change, the network list is auto-refreshed after a brief debounce.
-pub(super) fn setup_live_updates(
-    widgets: &PanelWidgets,
-    state: Rc<RefCell<AppState>>,
-    panel_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+pub(super) fn setup_live_updates(widgets: &PanelWidgets, state: Rc<RefCell<AppState>>) {
     let list_box = widgets.network_list_box.clone();
-    let status = widgets.status_label.clone();
+    let status = widgets.wifi_status_label.clone();
     let switch = widgets.wifi_switch.clone();
     let wifi_tab = widgets.wifi_tab.clone();
     let home = widgets.home.clone();
@@ -91,13 +83,14 @@ pub(super) fn setup_live_updates(
                     let wifi_tab = wifi_tab.clone();
                     let home = home.clone();
                     async move {
-                        let wifi = get_wifi(&state);
+                        let Some(wifi) = get_wifi(&state) else { return };
                         if kind == RefreshKind::Device {
                             refresh_home_wifi_snapshot(&wifi, &home).await;
                             if wifi_tab.is_active() {
                                 match wifi.is_wifi_enabled().await {
                                     Ok(enabled) if wifi_tab.is_active() => {
-                                        switch.set_active(enabled)
+                                        switch.set_state(enabled);
+                                        switch.set_active(enabled);
                                     }
                                     Err(e) => log::error!("Failed to check WiFi state: {e}"),
                                     _ => {}
@@ -119,7 +112,7 @@ pub(super) fn setup_live_updates(
         let refreshes = Rc::clone(&refreshes);
 
         glib::spawn_future_local(async move {
-            let wifi = get_wifi(&state);
+            let Some(wifi) = get_wifi(&state) else { return };
             let conn = wifi.connection();
             let device_path = wifi.wifi_device_path();
 
@@ -163,24 +156,10 @@ pub(super) fn setup_live_updates(
                     args.reason
                 );
 
-                // NM device state constants:
-                //   20  = Unavailable  (e.g. Wi-Fi radio off)
-                //   30  = Disconnected
-                //   100 = Activated (connected)
-                let new_state = args.new_state;
-
-                let is_hidden = !panel_visible.load(std::sync::atomic::Ordering::Relaxed);
-
-                if new_state == 100 {
-                    // Connected — stop the background reconnect loop immediately.
-                    super::scanning::stop_wifi_bg_reconnect(&state);
-                    log::info!("StateChanged: connected — bg reconnect loop stopped");
-                } else if (new_state == 30 || new_state == 20) && is_hidden {
-                    // Disconnected while panel is hidden — start the loop.
+                if args.new_state == NM_DEVICE_STATE_DISCONNECTED {
                     super::scanning::start_wifi_bg_reconnect(Rc::clone(&state));
-                    log::info!(
-                        "StateChanged: disconnected while hidden — bg reconnect loop started"
-                    );
+                } else {
+                    super::scanning::stop_wifi_bg_reconnect(&state);
                 }
 
                 refreshes.request(RefreshKind::Device);
@@ -193,11 +172,10 @@ pub(super) fn setup_live_updates(
     // existing stream idle while awaiting another subscription on the same bus.
     for added in [true, false] {
         let state = Rc::clone(&state);
-        let wifi_tab = wifi_tab.clone();
         let refreshes = Rc::clone(&refreshes);
 
         glib::spawn_future_local(async move {
-            let wifi = get_wifi(&state);
+            let Some(wifi) = get_wifi(&state) else { return };
             let conn = wifi.connection();
             let device_path = wifi.wifi_device_path();
 
@@ -218,7 +196,7 @@ pub(super) fn setup_live_updates(
             };
 
             let request_refresh = || {
-                if wifi_tab.is_active() {
+                if state.borrow().can_refresh_wifi_list() {
                     refreshes.request(RefreshKind::Networks);
                 }
             };

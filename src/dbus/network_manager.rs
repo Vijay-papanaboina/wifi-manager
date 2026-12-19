@@ -19,6 +19,8 @@ pub(crate) struct WifiManager {
 
 /// NM device type constant for WiFi
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
+/// The adapter is available but has no active or pending connection.
+pub(crate) const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AccessPointReadError {
@@ -84,6 +86,16 @@ impl WifiManager {
         log::info!("Found WiFi device: {}", wifi_device_path);
 
         Ok(Self { connection, wifi_device_path })
+    }
+
+    /// Read the current state before requesting a background scan.
+    pub(crate) async fn is_disconnected(&self) -> zbus::Result<bool> {
+        let device = DeviceProxy::builder(&self.connection)
+            .path(self.wifi_device_path.clone())?
+            .uncached_properties(&["State"])
+            .build()
+            .await?;
+        Ok(device.device_state().await? == NM_DEVICE_STATE_DISCONNECTED)
     }
 
     /// Trigger a WiFi scan.

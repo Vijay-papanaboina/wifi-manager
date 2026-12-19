@@ -5,14 +5,14 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::Args;
-use crate::{app, config, daemon, dbus, ui};
+use crate::{app, config, daemon, ui};
 
 const APP_ID: &str = "com.github.wifi_manager.WifiManager";
 
 /// Start the daemon, or send a command to an already-running instance.
 pub(crate) fn run(args: Args) {
     if let Some(preset) = args.charge_limit_helper {
-        let exit_code = ui::power::run_charge_limit_helper(&preset);
+        let exit_code = crate::controls::charge_limit::run_charge_limit_helper(&preset);
         std::process::exit(exit_code);
     }
 
@@ -81,7 +81,17 @@ fn start_application() {
         });
     }
 
-    application.connect_activate(|application| {
+    let running_panel = std::cell::RefCell::new(None::<daemon::PanelState>);
+    application.connect_activate(move |application| {
+        if let Some(panel) = running_panel.borrow().as_ref() {
+            panel.show();
+            return;
+        }
+        if !gtk4_layer_shell::is_supported() {
+            eprintln!("wifi-manager requires a Wayland compositor that supports layer shell");
+            application.quit();
+            return;
+        }
         log::info!("Application activated");
 
         let widgets = ui::window::build_window(application);
@@ -94,25 +104,36 @@ fn start_application() {
             widgets.backdrop.downgrade().into()
         };
 
-        let panel_state = daemon::PanelState::new(move |visible| {
-            let window_ref = window_ref.clone();
-            let backdrop_ref = backdrop_ref.clone();
-            glib::MainContext::default().invoke(move || {
-                if let Some(window) = window_ref.upgrade() {
-                    if visible {
-                        if let Some(backdrop) = backdrop_ref.upgrade() {
-                            backdrop.present();
-                        }
-                        window.present();
-                    } else {
-                        window.set_visible(false);
-                        if let Some(backdrop) = backdrop_ref.upgrade() {
-                            backdrop.set_visible(false);
+        let reload_window = window_ref.clone();
+        let panel_state = daemon::PanelState::new(
+            move |visible| {
+                let window_ref = window_ref.clone();
+                let backdrop_ref = backdrop_ref.clone();
+                glib::MainContext::default().invoke(move || {
+                    if let Some(window) = window_ref.upgrade() {
+                        if visible {
+                            if let Some(backdrop) = backdrop_ref.upgrade() {
+                                backdrop.present();
+                            }
+                            window.present();
+                        } else {
+                            window.set_visible(false);
+                            if let Some(backdrop) = backdrop_ref.upgrade() {
+                                backdrop.set_visible(false);
+                            }
                         }
                     }
-                }
-            });
-        });
+                });
+            },
+            move || {
+                let window = reload_window.clone();
+                glib::MainContext::default().invoke(move || {
+                    if let Some(window) = window.upgrade() {
+                        gtk4::prelude::ActionGroupExt::activate_action(&window, "reload", None);
+                    }
+                });
+            },
+        );
 
         let outside_click = gtk4::GestureClick::new();
         outside_click.set_button(0);
@@ -121,11 +142,19 @@ fn start_application() {
             hide_state.hide();
         });
         widgets.backdrop.add_controller(outside_click);
+        widgets.window.connect_close_request({
+            let panel = panel_state.clone();
+            move |_| {
+                panel.hide();
+                glib::Propagation::Stop
+            }
+        });
+        running_panel.replace(Some(panel_state.clone()));
 
         // Audio, battery, display, and power actions do not depend on a
         // successful NetworkManager connection.  Start them immediately so
         // the Control Center remains navigable with optional services absent.
-        app::setup_system_controls(&widgets, panel_state.visible.clone());
+        app::setup_system_controls(&widgets);
 
         let daemon_state = panel_state.clone();
         glib::spawn_future_local(async move {
@@ -138,30 +167,10 @@ fn start_application() {
             }
         });
 
-        let app_panel_state = panel_state.clone();
-        glib::spawn_future_local(async move {
-            match dbus::network_manager::WifiManager::new().await {
-                Ok(wifi) => {
-                    log::info!("NetworkManager D-Bus connection established");
-                    let config = config::Config::load();
-                    app::setup(
-                        &widgets,
-                        wifi,
-                        app_panel_state.scan_requested.clone(),
-                        app_panel_state.clone(),
-                    );
-
-                    if config.show_on_start {
-                        app_panel_state.show();
-                    }
-                }
-                Err(error) => {
-                    log::error!("Failed to connect to NetworkManager: {error}");
-                    widgets.status_label.set_text("Error: NetworkManager unavailable");
-                    app_panel_state.show();
-                }
-            }
-        });
+        app::setup(&widgets, panel_state.clone());
+        if config::Config::load().show_on_start {
+            panel_state.show();
+        }
     });
 
     application.run();

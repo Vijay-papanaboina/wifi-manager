@@ -15,14 +15,14 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::controls::charge_limit::{
+    CHARGE_LIMIT_PRESETS, ChargeLimitController, ChargeLimitStatus,
+};
 use crate::dbus::power::{BatteryManager, PowerProfileManager};
 use crate::domain::power::{
     BatterySnapshot, BatteryState, PowerProfileSnapshot, battery_status_label, profile_status_label,
 };
-use crate::ui::{
-    power::{CHARGE_LIMIT_PRESETS, ChargeLimitController, ChargeLimitStatus, PowerWidgets},
-    window::PanelWidgets,
-};
+use crate::ui::{power::PowerWidgets, window::PanelWidgets};
 
 #[derive(Default)]
 struct PowerUiState {
