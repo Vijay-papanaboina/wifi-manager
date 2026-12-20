@@ -5,7 +5,7 @@
 
 /* ── Reset ─────────────────────────────────────────────────────────────────── */
 
-window.background:not(tooltip),
+window.background:not(tooltip):not(.power-dialog),
 window:not(tooltip) > box {
   background: transparent;
 }
@@ -582,6 +582,26 @@ tooltip {
 
 /* ── Dialog Buttons ────────────────────────────────────────────────────────── */
 
+window.power-dialog > box.dialog-vbox {
+  margin: 0;
+  padding: 24px;
+}
+
+window.power-dialog .dialog-action-box {
+  margin: 0;
+  padding: 0;
+}
+
+window.power-dialog .dialog-action-area {
+  margin: 0;
+  padding: 20px 0 0 0;
+  border-spacing: 12px;
+}
+
+window.power-dialog label {
+  color: rgba(255, 255, 255, 0.9);
+}
+
 window.dialog button {
   background: rgba(255, 255, 255, 0.08);
   color: rgba(255, 255, 255, 0.9);
@@ -598,12 +618,14 @@ window.dialog button:hover {
 }
 
 /* Destructive action button (e.g., Delete, Remove, Forget) */
-window.dialog button:last-child {
+window.dialog:not(.power-dialog) button:last-child,
+window.dialog.power-dialog button.power-confirm {
   background: rgba(224, 27, 36, 0.8);
   color: #ffffff;
 }
 
-window.dialog button:last-child:hover {
+window.dialog:not(.power-dialog) button:last-child:hover,
+window.dialog.power-dialog button.power-confirm:hover {
   background: #e01b24;
 }
 

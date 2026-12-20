@@ -22,6 +22,7 @@
     <file alias="wifi-manager-microphone-muted-symbolic.svg">svgs/wifi-manager-microphone-muted-symbolic.svg</file>
     <file alias="wifi-manager-microphone-symbolic.svg">svgs/wifi-manager-microphone-symbolic.svg</file>
     <file alias="wifi-manager-moon-symbolic.svg">svgs/wifi-manager-moon-symbolic.svg</file>
+    <file alias="wifi-manager-moon-off-symbolic.svg">svgs/wifi-manager-moon-off-symbolic.svg</file>
     <file alias="wifi-manager-more-symbolic.svg">svgs/wifi-manager-more-symbolic.svg</file>
     <file alias="wifi-manager-mouse-symbolic.svg">svgs/wifi-manager-mouse-symbolic.svg</file>
     <file alias="wifi-manager-music-symbolic.svg">svgs/wifi-manager-music-symbolic.svg</file>

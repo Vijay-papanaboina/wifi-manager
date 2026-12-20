@@ -51,7 +51,7 @@ mod tests {
         let names = resource
             .enumerate_children(ICON_RESOURCE_PREFIX, gio::ResourceLookupFlags::NONE)
             .expect("compiled icon resource children are available");
-        assert_eq!(names.len(), 45);
+        assert_eq!(names.len(), 46);
         for name in &names {
             let path = format!("{ICON_RESOURCE_PREFIX}/{name}");
             resource

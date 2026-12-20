@@ -125,7 +125,7 @@ impl Default for Config {
             brightness_icon: "wifi-manager-sun-symbolic".to_string(),
             volume_icon: "wifi-manager-volume-high-symbolic".to_string(),
             night_mode_on_icon: "wifi-manager-moon-symbolic".to_string(),
-            night_mode_off_icon: "wifi-manager-moon-symbolic".to_string(),
+            night_mode_off_icon: "wifi-manager-moon-off-symbolic".to_string(),
             logout_icon: "wifi-manager-logout-symbolic".to_string(),
             reboot_icon: "wifi-manager-reboot-symbolic".to_string(),
             suspend_icon: "wifi-manager-sleep-symbolic".to_string(),
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(config.brightness_icon, "wifi-manager-sun-symbolic");
         assert_eq!(config.volume_icon, "wifi-manager-volume-high-symbolic");
         assert_eq!(config.night_mode_on_icon, "wifi-manager-moon-symbolic");
-        assert_eq!(config.night_mode_off_icon, "wifi-manager-moon-symbolic");
+        assert_eq!(config.night_mode_off_icon, "wifi-manager-moon-off-symbolic");
         assert_eq!(config.logout_icon, "wifi-manager-logout-symbolic");
         assert_eq!(config.reboot_icon, "wifi-manager-reboot-symbolic");
         assert_eq!(config.suspend_icon, "wifi-manager-sleep-symbolic");

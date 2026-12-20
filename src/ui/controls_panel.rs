@@ -1,8 +1,14 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use futures_util::future::LocalBoxFuture;
-use gtk4::{Box, Button, Orientation, Scale, Window, glib, prelude::*};
+use gtk4::{Box, Button, Orientation, ResponseType, Scale, Window, glib, prelude::*};
+use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 
 use crate::config::Config;
 use crate::error::AppResult;
+
+pub(crate) const MUTED_VOLUME_ICON: &str = "wifi-manager-volume-muted-symbolic";
 
 fn set_pointer_cursor<W: IsA<gtk4::Widget>>(widget: &W) {
     if let Some(cursor) = gtk4::gdk::Cursor::from_name("pointer", None) {
@@ -29,69 +35,97 @@ pub(crate) fn set_button_glyph(button: &Button, glyph: &str) {
     button.set_child(Some(&icon));
 }
 
-fn show_confirm_dialog(
-    window: &Window,
+// GtkAlertDialog builds this same widget internally. Build it directly to set
+// the window's layer before it is shown.
+#[allow(deprecated)]
+fn power_dialog(
+    parent: &Window,
     title: &str,
     message: &str,
-    action: impl FnOnce() + 'static,
-) {
-    let dialog = gtk4::AlertDialog::builder()
+    buttons: &[(&str, ResponseType)],
+) -> gtk4::MessageDialog {
+    let dialog = gtk4::MessageDialog::builder()
+        .transient_for(parent)
+        .destroy_with_parent(true)
         .modal(true)
-        .message(title)
-        .detail(message)
-        .buttons(["Cancel", title])
-        .cancel_button(0)
-        .default_button(0)
+        .text(title)
+        .secondary_text(message)
         .build();
-
-    let window_clone = window.clone();
-    glib::spawn_future_local(async move {
-        // choose_future returns the index of the clicked button
-        if dialog.choose_future(Some(&window_clone)).await == Ok(1) {
-            action();
-        }
-    });
-}
-
-fn show_error_dialog(window: Option<&Window>, message: impl Into<String>) {
-    let message = message.into();
-    let dialog = gtk4::AlertDialog::builder()
-        .modal(true)
-        .message("Error")
-        .detail(&message)
-        .buttons(["Ok"])
-        .default_button(0)
-        .build();
-
-    if let Some(win) = window {
-        let win_clone = win.clone();
-        glib::spawn_future_local(async move {
-            let _ = dialog.choose_future(Some(&win_clone)).await;
-        });
-    } else {
-        // If no window is available, just print to log (already done by caller usually)
-        log::error!("Error dialog (no window context): {}", message);
+    dialog.add_css_class("power-dialog");
+    dialog.add_css_class("wifi-panel");
+    if let Some(message_box) = dialog.message_area().parent() {
+        message_box.set_margin_start(0);
+        message_box.set_margin_end(0);
     }
+    dialog.add_buttons(buttons);
+    dialog.set_default_response(buttons[0].1);
+    for &(_, response) in buttons {
+        if let Some(button) = dialog.widget_for_response(response) {
+            set_pointer_cursor(&button);
+            if response == ResponseType::Accept {
+                button.add_css_class("power-confirm");
+            }
+        }
+    }
+    if parent.is_layer_window() {
+        dialog.init_layer_shell();
+        dialog.set_namespace(Some("wifi-manager-power-dialog"));
+        dialog.set_layer(Layer::Overlay);
+        dialog.set_exclusive_zone(-1);
+        dialog.set_keyboard_mode(KeyboardMode::Exclusive);
+    }
+    parent.connect_closure(
+        "unmap",
+        false,
+        glib::closure_local!(
+            #[watch]
+            dialog,
+            move |_: Window| dialog.destroy()
+        ),
+    );
+    dialog
 }
 
+#[allow(deprecated)]
 fn connect_power_button(btn: &Button, title: &str, message: &str, action: PowerAction) {
     let title = title.to_string();
     let message = message.to_string();
     btn.connect_clicked(move |button| {
         let Some(window) = button.root().and_downcast::<Window>() else {
-            log::warn!("Power button '{}' was clicked but has no window attachment", title);
             return;
         };
-        let title_clone = title.clone();
-        let window_clone = window.clone();
-        show_confirm_dialog(&window, &title, &message, move || {
+        let dialog = power_dialog(
+            &window,
+            &title,
+            &message,
+            &[("Cancel", ResponseType::Cancel), (&title, ResponseType::Accept)],
+        );
+        let window = window.downgrade();
+        let action_title = title.clone();
+        dialog.connect_response(move |dialog, response| {
+            dialog.destroy();
+            if response != ResponseType::Accept {
+                return;
+            }
+            let window = window.clone();
+            let title = action_title.clone();
             glib::spawn_future_local(async move {
                 if let Err(error) = action().await {
-                    log::error!("{}: {}", title_clone, error);
-                    show_error_dialog(Some(&window_clone), error.to_string());
+                    log::error!("{title}: {error}");
+                    if let Some(window) = window.upgrade().filter(|window| window.is_mapped()) {
+                        let error_dialog = power_dialog(
+                            &window,
+                            "Error",
+                            &error.to_string(),
+                            &[("Ok", ResponseType::Ok)],
+                        );
+                        error_dialog.connect_response(|dialog, _| dialog.destroy());
+                        error_dialog.present();
+                    }
                 }
             });
         });
+        dialog.present();
     });
 }
 
@@ -114,6 +148,8 @@ pub(crate) struct ControlsPanel {
     brightness_btn: Button,
     volume_scale: Scale,
     volume_btn: Button,
+    volume_icon: Rc<RefCell<String>>,
+    volume_muted: Rc<Cell<bool>>,
     night_mode_scale: Scale,
     night_mode_btn: Button,
     poweroff_btn: Button,
@@ -149,6 +185,16 @@ impl ControlsPanel {
     pub(crate) fn volume_btn(&self) -> &Button {
         &self.volume_btn
     }
+    pub(crate) fn set_volume_muted(&self, muted: bool) {
+        if self.volume_muted.replace(muted) != muted {
+            self.update_volume_icon();
+        }
+    }
+    fn update_volume_icon(&self) {
+        let icon = self.volume_icon.borrow();
+        let glyph = if self.volume_muted.get() { MUTED_VOLUME_ICON } else { icon.as_str() };
+        set_button_glyph(&self.volume_btn, glyph);
+    }
     pub(crate) fn night_mode_scale(&self) -> &Scale {
         &self.night_mode_scale
     }
@@ -158,7 +204,8 @@ impl ControlsPanel {
     /// Apply configuration values that can change without rebuilding widgets.
     pub(crate) fn apply_config(&self, config: &Config) {
         set_button_glyph(&self.brightness_btn, &config.brightness_icon);
-        set_button_glyph(&self.volume_btn, &config.volume_icon);
+        self.volume_icon.replace(config.volume_icon.clone());
+        self.update_volume_icon();
         let night_mode_icon = if self.night_mode_scale.is_sensitive() {
             &config.night_mode_on_icon
         } else {
@@ -332,6 +379,8 @@ impl ControlsPanel {
             brightness_btn,
             volume_scale,
             volume_btn,
+            volume_icon: Rc::new(RefCell::new(config.volume_icon)),
+            volume_muted: Rc::new(Cell::new(false)),
             night_mode_scale,
             night_mode_btn,
             poweroff_btn: btn_poweroff,

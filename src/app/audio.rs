@@ -11,9 +11,9 @@ use std::rc::Rc;
 
 use crate::controls::audio::AudioManager;
 use crate::domain::audio::{AudioDevice, AudioDeviceKind, AudioSnapshot, device_status_label};
+use crate::ui::controls_panel::{ControlsPanel, MUTED_VOLUME_ICON};
 use crate::ui::{audio::AudioWidgets, window::PanelWidgets};
 
-const MUTED_VOLUME_ICON: &str = "wifi-manager-volume-muted-symbolic";
 const MUTED_MICROPHONE_ICON: &str = "wifi-manager-microphone-muted-symbolic";
 
 #[derive(Default)]
@@ -44,28 +44,13 @@ impl AudioUpdateGuards {
     }
 }
 
-#[derive(Clone)]
-struct DisplayVolumeControls {
-    scale: gtk4::Scale,
-    button: gtk4::Button,
-}
-
-impl DisplayVolumeControls {
-    fn from_panel(widgets: &PanelWidgets) -> Self {
-        Self {
-            scale: widgets.controls.volume_scale().clone(),
-            button: widgets.controls.volume_btn().clone(),
-        }
-    }
-}
-
 /// Start audio discovery and bind all Audio/Display controls.
 pub(crate) fn setup(widgets: &PanelWidgets) {
     let view = widgets.audio.clone();
     let home = widgets.home.clone();
     let state = Rc::new(RefCell::new(AudioUiState::default()));
     let updates = AudioUpdateGuards::new();
-    let display = DisplayVolumeControls::from_panel(widgets);
+    let display = widgets.controls.clone();
 
     render_unavailable(
         &view,
@@ -150,14 +135,14 @@ pub(crate) fn setup(widgets: &PanelWidgets) {
 
 fn wire_actions(
     view: &AudioWidgets,
-    display: &DisplayVolumeControls,
+    display: &ControlsPanel,
     state: Rc<RefCell<AudioUiState>>,
     updates: &AudioUpdateGuards,
     manager: Rc<AudioManager>,
 ) {
     view.output_scale.set_format_value_func(|_, value| format!("{}%", value.round() as i32));
     view.input_scale.set_format_value_func(|_, value| format!("{}%", value.round() as i32));
-    display.scale.set_format_value_func(|_, value| format!("{}%", value.round() as i32));
+    display.volume_scale().set_format_value_func(|_, value| format!("{}%", value.round() as i32));
 
     let manager_for_output_scale = Rc::clone(&manager);
     let state_for_output_scale = Rc::clone(&state);
@@ -199,8 +184,7 @@ fn wire_actions(
     let state_for_display_scale = Rc::clone(&state);
     let view_for_display_scale = view.clone();
     let display_guard = Rc::clone(&updates.display_scale);
-    let display_scale = display.scale.clone();
-    display_scale.connect_value_changed(move |scale| {
+    display.volume_scale().connect_value_changed(move |scale| {
         if display_guard.get() {
             return;
         }
@@ -259,8 +243,7 @@ fn wire_actions(
     let manager_for_display_mute = Rc::clone(&manager);
     let state_for_display_mute = Rc::clone(&state);
     let view_for_display_mute = view.clone();
-    let display_button = display.button.clone();
-    display_button.connect_clicked(move |_| {
+    display.volume_btn().connect_clicked(move |_| {
         let snapshot = state_for_display_mute.borrow();
         let Some(id) = snapshot.snapshot.default_output_id.clone() else {
             view_for_display_mute.status.set_text("Audio output unavailable");
@@ -339,7 +322,7 @@ fn render_snapshot(
     state: &Rc<RefCell<AudioUiState>>,
     snapshot: AudioSnapshot,
     updates: &AudioUpdateGuards,
-    display: &DisplayVolumeControls,
+    display: &ControlsPanel,
 ) {
     let output = default_device(&snapshot.outputs, snapshot.default_output_id.as_deref());
     let input = default_device(&snapshot.inputs, snapshot.default_input_id.as_deref());
@@ -394,7 +377,7 @@ fn render_snapshot(
 fn render_unavailable(
     view: &AudioWidgets,
     home: &crate::ui::home::HomeWidgets,
-    display: &DisplayVolumeControls,
+    display: &ControlsPanel,
     display_scale_update: &Cell<bool>,
     message: &str,
 ) {
@@ -421,7 +404,7 @@ fn render_unavailable(
 }
 
 fn render_display_controls(
-    display: &DisplayVolumeControls,
+    display: &ControlsPanel,
     output: Option<&AudioDevice>,
     scale_update: &Cell<bool>,
 ) {
@@ -430,10 +413,11 @@ fn render_display_controls(
         None => (0.0, false),
     };
 
-    display.button.set_sensitive(available);
-    display.scale.set_sensitive(available);
+    display.set_volume_muted(output.is_some_and(|device| device.muted));
+    display.volume_btn().set_sensitive(available);
+    display.volume_scale().set_sensitive(available);
     scale_update.set(true);
-    display.scale.set_value(volume);
+    display.volume_scale().set_value(volume);
     scale_update.set(false);
 }
 

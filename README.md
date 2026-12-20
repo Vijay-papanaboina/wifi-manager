@@ -304,7 +304,7 @@ system_icon = "wifi-manager-cpu-symbolic"
 # Primary quick-control icons.
 brightness_icon = "wifi-manager-sun-symbolic"
 volume_icon = "wifi-manager-volume-high-symbolic"
-night_mode_off_icon = "wifi-manager-moon-symbolic"
+night_mode_off_icon = "wifi-manager-moon-off-symbolic"
 night_mode_on_icon = "wifi-manager-moon-symbolic"
 
 # Network row icons (bundled/theme names or font glyphs).
