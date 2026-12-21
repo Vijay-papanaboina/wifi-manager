@@ -40,6 +40,8 @@ pub(crate) struct AppState {
     pub(crate) bt_devices: Vec<BluetoothDevice>,
     pub(crate) bt_row_paths: Vec<Option<String>>,
     pub(crate) bt_pending: HashMap<String, String>,
+    /// Device action error displayed ahead of routine refresh status.
+    pub(crate) bt_error: Option<String>,
     pub(crate) bt_scan_in_progress: bool,
     pub(crate) bt_auto_scan_source: Option<glib::SourceId>,
     pub(crate) bt_live_refresh_source: Option<glib::SourceId>,

@@ -12,7 +12,7 @@ use gtk4::glib;
 use crate::dbus::bluetooth_manager::BluetoothManager;
 use crate::ui::device_list;
 
-use super::{AppState, set_bluetooth_status};
+use super::{AppState, set_bluetooth_error, set_bluetooth_status};
 
 /// Extract BluetoothManager from AppState.
 pub(super) fn get_bt(state: &Rc<RefCell<AppState>>) -> Option<BluetoothManager> {
@@ -47,6 +47,7 @@ pub(super) fn clear_bt_list(
         let mut st = state.borrow_mut();
         st.bt_row_paths = row_paths;
         st.bt_devices.clear();
+        st.bt_error = None;
     }
     set_bluetooth_status(state, status, status_text);
 }
@@ -68,6 +69,7 @@ pub(super) fn build_remove_callback(
         let status = status.clone();
         let bt = bt.clone();
         glib::spawn_future_local(async move {
+            state.borrow_mut().bt_error = None;
             set_bluetooth_status(&state, &status, "Unpairing device...");
             {
                 let mut st = state.borrow_mut();
@@ -77,21 +79,14 @@ pub(super) fn build_remove_callback(
             match bt.remove_device(&device_path).await {
                 Ok(_) => {
                     set_bluetooth_status(&state, &status, "Device unpaired");
-                    {
-                        let mut st = state.borrow_mut();
-                        st.bt_pending.remove(&device_path);
-                    }
-                    refresh_bt_list(&state, &list_box, &status).await;
                 }
                 Err(e) => {
                     log::error!("Remove failed: {e}");
-                    set_bluetooth_status(&state, &status, &format!("Failed to unpair: {}", e));
-                    {
-                        let mut st = state.borrow_mut();
-                        st.bt_pending.remove(&device_path);
-                    }
+                    set_bluetooth_error(&state, &status, "Unpair failed");
                 }
             }
+            state.borrow_mut().bt_pending.remove(&device_path);
+            refresh_bt_list(&state, &list_box, &status).await;
         });
     })
 }

@@ -56,6 +56,7 @@ pub(crate) fn setup(widgets: &PanelWidgets, panel_state: crate::daemon::PanelSta
         bt_devices: Vec::new(),
         bt_row_paths: Vec::new(),
         bt_pending: HashMap::new(),
+        bt_error: None,
         bt_scan_in_progress: false,
         bt_auto_scan_source: None,
         bt_live_refresh_source: None,
@@ -212,8 +213,21 @@ pub(super) fn set_bluetooth_status(
     text: &str,
 ) {
     if bluetooth_owns_status(state) {
-        status.set_text(text);
+        let state = state.borrow();
+        let error = state.bt_error.as_deref();
+        status.set_wrap(error.is_some());
+        status.set_ellipsize(if error.is_some() {
+            gtk4::pango::EllipsizeMode::None
+        } else {
+            gtk4::pango::EllipsizeMode::End
+        });
+        status.set_text(error.unwrap_or(text));
     }
+}
+
+pub(super) fn set_bluetooth_error(state: &Rc<RefCell<AppState>>, status: &gtk4::Label, text: &str) {
+    state.borrow_mut().bt_error = Some(text.to_owned());
+    set_bluetooth_status(state, status, text);
 }
 
 /// Refresh the network list from D-Bus and update the UI.

@@ -15,7 +15,7 @@ use crate::ui::window::PanelWidgets;
 
 use super::bt_helpers::{clear_bt_list, get_bt, refresh_bt_list};
 use super::bt_scanning::{ManualBtScanUi, run_bt_scan_burst, start_bt_background_tasks};
-use super::{AppState, set_bluetooth_status};
+use super::{AppState, set_bluetooth_error, set_bluetooth_status};
 
 // Re-export scanning entry-points used by mod.rs
 pub(super) use super::bt_scanning::{
@@ -253,6 +253,7 @@ pub(super) fn setup_bluetooth(
                 let status = status.clone();
                 let switch = switch.clone();
 
+                state.borrow_mut().bt_error = None;
                 switch.set_sensitive(false);
                 state.borrow_mut().bt_power_transition_in_progress = true;
 
@@ -262,7 +263,7 @@ pub(super) fn setup_bluetooth(
                         None => {
                             if bt_tab_c.is_active() {
                                 switch.set_active(switch.state());
-                                set_bluetooth_status(&state, &status, "Bluetooth unavailable");
+                                set_bluetooth_error(&state, &status, "Bluetooth unavailable");
                             }
                             state.borrow_mut().bt_power_transition_in_progress = false;
                             switch.set_sensitive(true);
@@ -358,7 +359,7 @@ pub(super) fn setup_bluetooth(
                             if bt_tab_c.is_active() {
                                 switch.set_state(actual);
                                 switch.set_active(actual);
-                                set_bluetooth_status(&state, &status, "Toggle failed");
+                                set_bluetooth_error(&state, &status, "Toggle failed");
                             }
                         }
                     }
@@ -412,6 +413,8 @@ async fn handle_device_row_click(
     device: BluetoothDevice,
     bt: BluetoothManager,
 ) {
+    state.borrow_mut().bt_error = None;
+
     // Mark a device as pending and show a status update.
     let set_pending = |state: &Rc<RefCell<AppState>>,
                        status: &gtk4::Label,
@@ -438,35 +441,15 @@ async fn handle_device_row_click(
         });
     };
 
-    // Clear a pending entry and refresh the list.
-    let clear_pending = |state: &Rc<RefCell<AppState>>,
-                         bt_list_box: &gtk4::ListBox,
-                         status: &gtk4::Label,
-                         device: &BluetoothDevice| {
-        let mut st = state.borrow_mut();
-        st.bt_pending.remove(&device.device_path);
-        glib::spawn_future_local({
-            let state = Rc::clone(state);
-            let bt_list_box = bt_list_box.clone();
-            let status = status.clone();
-            async move {
-                refresh_bt_list(&state, &bt_list_box, &status).await;
-            }
-        });
-    };
-
     if device.connected {
         set_pending(&state, &status, &bt_list_box, &device, "Disconnecting", "Disconnecting");
         match bt.disconnect_device(&device.device_path).await {
             Ok(_) => {
                 glib::timeout_future(std::time::Duration::from_millis(500)).await;
-                clear_pending(&state, &bt_list_box, &status, &device);
-                refresh_bt_list(&state, &bt_list_box, &status).await;
             }
             Err(e) => {
                 log::error!("BT disconnect failed: {e}");
-                set_bluetooth_status(&state, &status, "Disconnect failed");
-                clear_pending(&state, &bt_list_box, &status, &device);
+                set_bluetooth_error(&state, &status, "Disconnect failed");
             }
         }
     } else if device.paired {
@@ -474,13 +457,10 @@ async fn handle_device_row_click(
         match bt.connect_device(&device.device_path).await {
             Ok(_) => {
                 glib::timeout_future(std::time::Duration::from_millis(1000)).await;
-                clear_pending(&state, &bt_list_box, &status, &device);
-                refresh_bt_list(&state, &bt_list_box, &status).await;
             }
             Err(e) => {
                 log::error!("BT connect failed: {e}");
-                set_bluetooth_status(&state, &status, "Connection failed");
-                clear_pending(&state, &bt_list_box, &status, &device);
+                set_bluetooth_error(&state, &status, "Connection failed");
             }
         }
     } else {
@@ -490,16 +470,23 @@ async fn handle_device_row_click(
             Ok(_) => {
                 let _ = bt.trust_device(&device.device_path, true).await;
                 set_pending(&state, &status, &bt_list_box, &device, "Connecting", "Connecting to");
-                let _ = bt.connect_device(&device.device_path).await;
+                if let Err(e) = bt.connect_device(&device.device_path).await {
+                    log::error!("BT connect after pairing failed: {e}");
+                    set_bluetooth_error(&state, &status, "Connection failed");
+                }
                 glib::timeout_future(std::time::Duration::from_millis(1000)).await;
-                clear_pending(&state, &bt_list_box, &status, &device);
-                refresh_bt_list(&state, &bt_list_box, &status).await;
             }
             Err(e) => {
                 log::error!("BT pairing failed: {e}");
-                set_bluetooth_status(&state, &status, "Pairing failed — try bluetoothctl");
-                clear_pending(&state, &bt_list_box, &status, &device);
+                set_bluetooth_error(
+                    &state,
+                    &status,
+                    "Pairing failed. Make sure a Bluetooth pairing agent is running, or pair with bluetoothctl.",
+                );
             }
         }
     }
+
+    state.borrow_mut().bt_pending.remove(&device.device_path);
+    refresh_bt_list(&state, &bt_list_box, &status).await;
 }
