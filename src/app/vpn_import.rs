@@ -133,19 +133,22 @@ async fn import_vpn_profile(path: PathBuf) -> AppResult<String> {
 
     if output.success() {
         let after = list_vpn_profile_uuids().await?;
-        let imported: Vec<String> = after.difference(&before).cloned().collect();
-        for uuid in &imported {
-            run_nmcli(&["connection", "modify", "uuid", uuid, "connection.autoconnect", "no"])
-                .await?
-                .into_success("nmcli")?;
-            // Bring down the connection if NM auto-activated it.
-            run_nmcli(&["connection", "down", "uuid", uuid]).await?.into_success("nmcli")?;
+        let Some(uuid) = imported_uuid(&output.stdout, &before, &after) else {
+            return Ok(
+                "VPN profile imported, but could not identify it; check autoconnect settings"
+                    .to_string(),
+            );
+        };
+        run_nmcli(&["connection", "modify", "uuid", &uuid, "connection.autoconnect", "no"])
+            .await?
+            .into_success("nmcli")?;
+        let active = run_nmcli(&["-t", "-f", "UUID", "connection", "show", "--active"])
+            .await?
+            .into_success("nmcli")?;
+        if active.stdout.lines().any(|line| line.trim() == uuid) {
+            run_nmcli(&["connection", "down", "uuid", &uuid]).await?.into_success("nmcli")?;
         }
-        if imported.is_empty() {
-            Ok("VPN profile imported".to_string())
-        } else {
-            Ok("VPN profile imported (autoconnect disabled)".to_string())
-        }
+        Ok("VPN profile imported (autoconnect disabled)".to_string())
     } else {
         let stderr = output.stderr.trim().to_string();
         if stderr.is_empty() {
@@ -161,6 +164,23 @@ async fn import_vpn_profile(path: PathBuf) -> AppResult<String> {
             Err(AppError::from(stderr))
         }
     }
+}
+
+// Match UUID tokens in nmcli's success message against newly observed profiles.
+fn imported_uuid(
+    output: &str,
+    before: &HashSet<String>,
+    after: &HashSet<String>,
+) -> Option<String> {
+    let matches: HashSet<&String> = after
+        .difference(before)
+        .filter(|uuid| {
+            output
+                .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+                .any(|token| token.eq_ignore_ascii_case(uuid))
+        })
+        .collect();
+    if matches.len() == 1 { matches.into_iter().next().cloned() } else { None }
 }
 
 /// Return the set of UUIDs for all VPN/WireGuard profiles known to NM.
@@ -185,4 +205,27 @@ async fn list_vpn_profile_uuids() -> AppResult<HashSet<String>> {
 /// Thin wrapper around the shared asynchronous subprocess adapter.
 async fn run_nmcli(args: &[&str]) -> AppResult<CommandOutput> {
     process::run("nmcli", args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_only_the_reported_new_profile() {
+        let before = HashSet::from(["11111111-1111-1111-1111-111111111111".to_string()]);
+        let uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let after = HashSet::from([
+            before.iter().next().unwrap().clone(),
+            uuid.to_string(),
+            other.to_string(),
+        ]);
+        assert_eq!(
+            imported_uuid(&format!("Connection imported ({uuid})"), &before, &after).as_deref(),
+            Some(uuid)
+        );
+        assert!(imported_uuid("Connection imported", &before, &after).is_none());
+        assert!(imported_uuid(&format!("{uuid} {other}"), &before, &after).is_none());
+    }
 }

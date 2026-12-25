@@ -18,7 +18,7 @@ pub(crate) fn parse_cpu_counters(contents: &str) -> Option<CpuCounters> {
     if values.len() < 4 {
         return None;
     }
-    let total = values.iter().copied().fold(0_u64, u64::saturating_add);
+    let total = values.iter().take(8).copied().fold(0_u64, u64::saturating_add);
     let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
     Some(CpuCounters { total, idle })
 }
@@ -258,6 +258,13 @@ pub(crate) struct SystemSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excludes_guest_counters_already_in_user_and_nice() {
+        let counters = parse_cpu_counters("cpu 100 20 30 40 5 6 7 8 50 10").unwrap();
+        assert_eq!(counters.total, 216);
+        assert_eq!(counters.idle, 45);
+    }
 
     #[test]
     fn parses_cpu_and_rejects_counter_reset() {

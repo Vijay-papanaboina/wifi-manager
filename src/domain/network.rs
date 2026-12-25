@@ -24,22 +24,30 @@ impl fmt::Display for SecurityType {
 /// Frequency band derived from an access point frequency in MHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Band {
-    TwoGhz,
-    FiveGhz,
+    TwoPointFour,
+    Five,
+    Six,
 }
 
 impl fmt::Display for Band {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::TwoGhz => "2.4 GHz",
-            Self::FiveGhz => "5 GHz",
+            Self::TwoPointFour => "2.4 GHz",
+            Self::Five => "5 GHz",
+            Self::Six => "6 GHz",
         })
     }
 }
 
 impl Band {
     pub(crate) fn from_frequency(freq: u32) -> Self {
-        if freq >= 4900 { Self::FiveGhz } else { Self::TwoGhz }
+        if freq >= 5935 {
+            Self::Six
+        } else if freq >= 4900 {
+            Self::Five
+        } else {
+            Self::TwoPointFour
+        }
     }
 }
 
@@ -69,10 +77,31 @@ pub(crate) fn security_from_flags(flags: u32, wpa_flags: u32, rsn_flags: u32) ->
     SecurityType::Open
 }
 
+/// A collision-free, GTK-safe identifier for arbitrary SSID bytes.
+pub(crate) fn ssid_label(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &str = "[ssid-hex]";
+    if bytes.iter().all(|byte| *byte == 0) {
+        return None;
+    }
+    if let Ok(name) = std::str::from_utf8(bytes)
+        && !name.starts_with(PREFIX)
+        && !name.chars().any(char::is_control)
+    {
+        return Some(name.to_string());
+    }
+    use std::fmt::Write;
+    let mut label = PREFIX.to_string();
+    for byte in bytes {
+        write!(label, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    Some(label)
+}
+
 /// A deduplicated Wi-Fi network presented to the application/UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Network {
     pub(crate) ssid: String,
+    pub(crate) ssid_bytes: Vec<u8>,
     pub(crate) strength: u8,
     pub(crate) security: SecurityType,
     pub(crate) is_connected: bool,
@@ -113,9 +142,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssid_labels_preserve_identity_and_are_safe() {
+        assert_eq!(ssid_label(b"Cafe").as_deref(), Some("Cafe"));
+        assert_eq!(ssid_label(&[]), None);
+        assert_eq!(ssid_label(&[0, 0]), None);
+        assert_eq!(ssid_label(&[0xff]).as_deref(), Some("[ssid-hex]ff"));
+        assert_eq!(ssid_label(&[0xfe]).as_deref(), Some("[ssid-hex]fe"));
+        assert_eq!(ssid_label(b"a\0b").as_deref(), Some("[ssid-hex]610062"));
+        assert_ne!(ssid_label(b"[ssid-hex]ff"), ssid_label(&[0xff]));
+    }
+
+    #[test]
     fn maps_frequency_to_expected_band() {
-        assert_eq!(Band::from_frequency(2412), Band::TwoGhz);
-        assert_eq!(Band::from_frequency(4900), Band::FiveGhz);
+        assert_eq!(Band::from_frequency(2412), Band::TwoPointFour);
+        assert_eq!(Band::from_frequency(4900), Band::Five);
+        assert_eq!(Band::from_frequency(5934), Band::Five);
+        assert_eq!(Band::from_frequency(5935), Band::Six);
+        assert_eq!(Band::from_frequency(5955).to_string(), "6 GHz");
     }
 
     #[test]
@@ -134,11 +177,12 @@ mod tests {
     fn network(ssid: &str, strength: u8, ap_path: &str) -> Network {
         Network {
             ssid: ssid.to_string(),
+            ssid_bytes: ssid.as_bytes().to_vec(),
             strength,
             security: SecurityType::Open,
             is_connected: false,
             is_saved: false,
-            band: Band::TwoGhz,
+            band: Band::TwoPointFour,
             ap_path: ap_path.to_string(),
             connection_path: None,
         }

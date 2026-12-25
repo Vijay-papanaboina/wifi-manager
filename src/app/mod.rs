@@ -52,6 +52,7 @@ pub(crate) fn setup(widgets: &PanelWidgets, panel_state: crate::daemon::PanelSta
         config: crate::config::Config::load(),
         networks: Vec::new(),
         selected_ssid: None,
+        password_generation: 0,
         bluetooth: None,
         bt_devices: Vec::new(),
         bt_row_paths: Vec::new(),

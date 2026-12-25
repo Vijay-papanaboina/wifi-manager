@@ -138,12 +138,9 @@ impl WifiManager {
 
                 // Read AP properties
                 let ssid_bytes = ap.ssid().await?;
-                let ssid = String::from_utf8_lossy(&ssid_bytes).to_string();
-
-                // Skip hidden networks (empty SSID)
-                if ssid.is_empty() {
+                let Some(ssid) = crate::domain::network::ssid_label(&ssid_bytes) else {
                     return Ok::<Option<Network>, zbus::Error>(None);
-                }
+                };
 
                 let strength = ap.strength().await?;
                 let frequency = ap.frequency().await?;
@@ -163,6 +160,7 @@ impl WifiManager {
 
                 Ok(Some(Network {
                     ssid,
+                    ssid_bytes,
                     strength,
                     security,
                     is_connected,
@@ -257,14 +255,14 @@ impl WifiManager {
                     zbus::Error::Failure("Password required for WPA2 network".into())
                 })?;
                 log::info!("Connecting to WPA2 network '{}'", network.ssid);
-                super::connection::build_wpa_psk_settings(&network.ssid, psk)
+                super::connection::build_wpa_psk_settings(&network.ssid_bytes, psk)
             }
             SecurityType::WPA3 => {
                 let psk = password.ok_or_else(|| {
                     zbus::Error::Failure("Password required for WPA3 network".into())
                 })?;
                 log::info!("Connecting to WPA3 network '{}'", network.ssid);
-                super::connection::build_wpa3_settings(&network.ssid, psk)
+                super::connection::build_wpa3_settings(&network.ssid_bytes, psk)
             }
             SecurityType::Enterprise => {
                 return Err(zbus::Error::Failure(
@@ -381,18 +379,16 @@ impl WifiManager {
                 if let Some(wifi_settings) = settings.get("802-11-wireless")
                     && let Some(ssid_val) = wifi_settings.get("ssid")
                     && let Ok(ssid_bytes) = <Vec<u8>>::try_from(ssid_val.clone())
+                    && let Some(ssid) = crate::domain::network::ssid_label(&ssid_bytes)
                 {
-                    let ssid = String::from_utf8_lossy(&ssid_bytes).to_string();
-                    if !ssid.is_empty() {
-                        let path = conn_path.to_string();
-                        match ssid_map.get(&ssid) {
-                            Some(existing) if existing <= &path => {}
-                            _ => {
-                                // Multiple profiles can share an SSID. Keep a
-                                // deterministic path until the UI can expose
-                                // profile selection explicitly.
-                                ssid_map.insert(ssid, path);
-                            }
+                    let path = conn_path.to_string();
+                    match ssid_map.get(&ssid) {
+                        Some(existing) if existing <= &path => {}
+                        _ => {
+                            // Multiple profiles can share an SSID. Keep a
+                            // deterministic path until the UI can expose
+                            // profile selection explicitly.
+                            ssid_map.insert(ssid, path);
                         }
                     }
                 }

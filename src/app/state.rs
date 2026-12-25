@@ -36,6 +36,7 @@ pub(crate) struct AppState {
     pub(crate) config: crate::config::Config,
     pub(crate) networks: Vec<Network>,
     pub(crate) selected_ssid: Option<String>,
+    pub(crate) password_generation: u64,
     pub(crate) bluetooth: Option<BluetoothManager>,
     pub(crate) bt_devices: Vec<BluetoothDevice>,
     pub(crate) bt_row_paths: Vec<Option<String>>,

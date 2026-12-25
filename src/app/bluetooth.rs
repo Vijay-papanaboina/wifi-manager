@@ -383,21 +383,17 @@ pub(super) fn setup_bluetooth(
                 let status = status_c.clone();
                 let bt_list_box = bt_list_box_c.clone();
 
+                let (device, bt) = {
+                    let st = state.borrow();
+                    let dev_path = st.bt_row_paths.get(index).and_then(|v| v.clone());
+                    let dev = dev_path.and_then(|path| {
+                        st.bt_devices.iter().find(|d| d.device_path == path).cloned()
+                    });
+                    let bt = st.bluetooth.clone();
+                    (dev, bt)
+                };
+                let (Some(device), Some(bt)) = (device, bt) else { return };
                 glib::spawn_future_local(async move {
-                    let (device, bt) = {
-                        let st = state.borrow();
-                        let dev_path = st.bt_row_paths.get(index).and_then(|v| v.clone());
-                        let dev = dev_path.and_then(|path| {
-                            st.bt_devices.iter().find(|d| d.device_path == path).cloned()
-                        });
-                        let bt = st.bluetooth.clone();
-                        (dev, bt)
-                    };
-
-                    let (Some(device), Some(bt)) = (device, bt) else {
-                        return;
-                    };
-
                     handle_device_row_click(state, status, bt_list_box, device, bt).await;
                 });
             });

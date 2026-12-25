@@ -72,8 +72,10 @@ pub(crate) fn build_network_row(
     // Subtitle line (Band · Connectivity · Pending)
     let mut subtitle_parts = Vec::new();
 
-    if network.band == Band::FiveGhz {
-        subtitle_parts.push("5G".to_string());
+    match network.band {
+        Band::Five => subtitle_parts.push("5G".to_string()),
+        Band::Six => subtitle_parts.push("6G".to_string()),
+        Band::TwoPointFour => {}
     }
 
     if network.is_connected {

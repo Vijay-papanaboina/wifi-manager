@@ -77,6 +77,13 @@ where
         .await
         .map_err(|error| AppError::process("communicate with subprocess", error.to_string()))?;
 
+    if subprocess.has_signaled() {
+        return Err(AppError::process(
+            "run subprocess",
+            format!("{program} terminated by signal {}", subprocess.term_sig()),
+        ));
+    }
+
     Ok(CommandOutput {
         status: subprocess.exit_status(),
         stdout: stdout
@@ -91,6 +98,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_signal_termination() {
+        let context = gtk4::glib::MainContext::new();
+        let result = context
+            .with_thread_default(|| context.block_on(run("sh", ["-c", "kill -TERM $$"])))
+            .unwrap();
+        assert!(result.unwrap_err().to_string().contains("terminated by signal 15"));
+    }
 
     #[test]
     fn preserves_failure_diagnostics() {
